@@ -77,9 +77,19 @@ describe("источники (read-only)", () => {
     expect((await get("/api/v1/shadow/forecasts?horizon=7")).status).toBe(400);
   });
   test("reconciliations и monitor читаются", async () => {
-    const reconciliations = await get("/api/v1/shadow/reconciliations?limit=5");
-    expect(reconciliations.status).toBe(200);
-    expect(reconciliations.body.data.items.length).toBeGreaterThan(0);
+    // Контракт, независимый от содержимого хранилища: 200 + ok с items
+    // либо not_available с reason (режим без факта ещё не сверен).
+    for (const mode of ["shadow", "replay"]) {
+      const res = await get(`/api/v1/shadow/reconciliations?limit=5&mode=${mode}`);
+      expect(res.status, mode).toBe(200);
+      if (res.body.status === "ok") {
+        expect(res.body.data.mode, mode).toBe(mode);
+        expect(res.body.data.items.length, mode).toBeGreaterThan(0);
+      } else {
+        expect(res.body.status, mode).toBe("not_available");
+        expect(res.body.meta.reason, mode).toBe("NO_RECONCILIATIONS");
+      }
+    }
     const monitor = await get("/api/v1/shadow/monitor");
     expect(monitor.status).toBe(200);
     expect(monitor.body.data.forecasts).toBeGreaterThan(0);

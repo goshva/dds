@@ -153,11 +153,13 @@ export async function renderApp(root: HTMLElement, hash: string, get: typeof api
   if (page === "history") {
     content = block(history, () => {
       const data = (history as { data: HistoryDto }).data;
-      if (!data.returnedPoints) return historyEmpty();
       const cov = coverage.status === "ok" ? (coverage as { data: CoverageDto }).data : null;
       const stateKey = `${range}|${from}|${to}`;
       if (stateKey !== historyPageKey) { historyPageKey = stateKey; historyPageIndex = 0; }
+      // B4: пустой успешный ответ тоже кэшируется — иначе rerender из кэша
+      // уходит в fallback и теряет статус источника.
       historyCache = { history: data, coverage: cov, range, from, to, sourceStatus };
+      if (!data.returnedPoints) return historyEmpty();
       return historyPage({ history: data, coverage: cov, activeRange: range, from, to, page: historyPageIndex });
     });
   } else if (page === "quality") {

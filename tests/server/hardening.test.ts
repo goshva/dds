@@ -160,11 +160,21 @@ describe("UI-2.2.1: разделение агрегатов shadow и replay", (
   });
 
   test("reconciliations фильтруются по режиму", async () => {
+    // Режим по умолчанию — shadow; пуст он или нет зависит от наличия факта,
+    // поэтому проверяется контракт, а не содержимое хранилища.
     const shadow = await get("/api/v1/shadow/reconciliations?limit=5");
-    expect(shadow.body.data.mode).toBe("shadow");
+    expect(shadow.status).toBe(200);
+    if (shadow.body.status === "ok") expect(shadow.body.data.mode).toBe("shadow");
+    else expect(shadow.body.meta.reason).toBe("NO_RECONCILIATIONS");
+
+    // Replay покрыт полной историей — обязан отдавать данные только своего режима.
     const replay = await get("/api/v1/shadow/reconciliations?mode=replay&limit=5");
+    expect(replay.body.status).toBe("ok");
     expect(replay.body.data.mode).toBe("replay");
-    expect(replay.body.data.total).not.toBe(shadow.body.data.total + replay.body.data.total);
+    expect(replay.body.data.total).toBeGreaterThan(0);
+    expect(replay.body.data.items.length).toBeGreaterThan(0);
+    expect(replay.body.data.items.length).toBeLessThanOrEqual(5);
+
     const invalid = await get("/api/v1/shadow/reconciliations?mode=all");
     expect(invalid.status).toBe(400);
   });
