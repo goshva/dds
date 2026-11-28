@@ -69,6 +69,10 @@ function coverageValue(coverage: CoverageDto | null): string {
 
 export function historyDataHeader(input: { history: HistoryDto; coverage: CoverageDto | null; activeRange: string }): TrustedHtml {
   const { history, coverage } = input;
+  // UI-2.3-FIX: при range=all API получает from/to = null; показываем эффективный период,
+  // который сервер фактически использовал (requested ?? available).
+  const effectiveFrom = history.requested.from ?? history.available.from;
+  const effectiveTo = history.requested.to ?? history.available.to;
   const quality = !coverage ? "NOT_AVAILABLE" : coverage.completeness === "COMPLETE" ? "OK" : coverage.completeness === "PARTIAL" ? "PENDING" : "NOT_AVAILABLE";
   const unavailable = "[Н/Д]";
   return card({
@@ -76,7 +80,7 @@ export function historyDataHeader(input: { history: HistoryDto; coverage: Covera
     subtitle: "период, глубина истории и полнота по данным API",
     right: trusted(`${statusBadge({ status: quality as never, text: coverage ? `полнота: ${coverage.completeness}` : "полнота: данные недоступны" })}${history.rangeClamped ? ` ${statusBadge({ status: "PENDING", text: "диапазон выходит за доступные данные" })}` : ""}`),
     body: kpiGrid([
-      { label: "Период запроса", value: `${formatDate(history.requested.from)} — ${formatDate(history.requested.to)}`, note: `диапазон: ${input.activeRange}`, status: "OK" },
+      { label: "Период запроса", value: `${formatDate(effectiveFrom)} — ${formatDate(effectiveTo)}`, note: `диапазон: ${input.activeRange}`, status: "OK" },
       { label: "Первая доступная дата", value: coverage ? formatDate(coverage.firstDate) : unavailable, status: coverage ? "OK" : "NOT_AVAILABLE" },
       { label: "Последняя доступная дата", value: coverage ? formatDate(coverage.lastDate) : unavailable, status: coverage ? "OK" : "NOT_AVAILABLE" },
       { label: "Доступных наблюдений", value: coverage ? formatNumber(coverage.days) : unavailable, note: coverage ? "дни с фактическими значениями" : "coverage API недоступен", status: coverage ? "OK" : "NOT_AVAILABLE" },
