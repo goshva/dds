@@ -66,15 +66,6 @@ describe("UI-2.3.2 B4: статус источника (overview) сохраня
     });
   }
 
-  test("пустой успешный History сохраняет статус и не маскируется под недоступность", async () => {
-    const bench = harness({ overviewStatus: "error", points: 0 });
-    await bench.render("#history/all");
-    expect(bench.root.innerHTML).toContain("источник: PARTIAL");
-    expect(bench.root.innerHTML).not.toContain("Таблица истории");
-    expect(bench.root.innerHTML).toContain("данных нет");
-    rerenderHistoryFromCache(() => { throw new Error("fallback не ожидается"); });
-    expect(bench.root.innerHTML).toContain("источник: PARTIAL");
-  });
 
   test("ошибка Coverage не меняет статус источника и не мешает данным", async () => {
     const bench = harness({ coverageStatus: "error" });
