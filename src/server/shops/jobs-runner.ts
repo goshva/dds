@@ -1,9 +1,7 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
 import { normalizeObservation, observationHash } from "./jobs-schema";
 import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
-
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
-
 export interface PreflightReport {
   shopNo: string;
   datasetId: number;
@@ -15,7 +13,6 @@ export interface PreflightReport {
   fieldsAvailable: string[];
   warnings: string[];
 }
-
 export interface PageResult { page: number; rows: number; }
 
 export interface FetchResult {
@@ -100,8 +97,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       const job = store.getJob(jobId);
       if (!job || !ACTIVE_STATUSES.includes(job.status)) return false;
       cancelled.add(jobId);
-      store.updateJob(jobId, { status: "CANCELLED", finishedAt: new Date().toISOString() });
-      store.appendEvent(jobId, "WARN", `TASK CANCELLED by user (стадия ${job.status})`);
+      // Терминальный статус выставляет только finalize() после сбора фактических counters.
+      store.appendEvent(jobId, "WARN", `CANCELLATION REQUESTED (стадия ${job.status})`);
       return true;
     },
 
@@ -111,18 +108,22 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
   async function execute(jobId: string): Promise<void> {
     const job = store.getJob(jobId);
     if (!job) return;
-    if (isCancelled(jobId) || job.status === "CANCELLED") { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); return; }
-    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
     // Один RetryContext на весь жизненный цикл задания: preflight и fetch пишут в одни счётчики.
-    const context = createRetryContext(jobId);
+    const context = createRetryContext(jobId, (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`));
+    // Флаг выставляется только после успешной фиксации транзакции: сбой записи не даёт ложного терминального статуса.
     let finalized = false;
     const finalize = (status: "SUCCESS" | "PARTIAL" | "NO_DATA" | "FAILED" | "CANCELLED" | "INTERRUPTED", errorMessage?: string): void => {
       if (finalized) return;
-      finalized = true;
-      store.saveRetrySummary(jobId, context.counters);
-      store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
-      store.updateJob(jobId, errorMessage === undefined ? { status, finishedAt: new Date().toISOString() } : { status, finishedAt: new Date().toISOString(), errorMessage });
-    };
+      try {
+        store.finalizeJob({ runId: jobId, status, errorMessage: errorMessage ?? null, counters: context.counters });
+        store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
+        finalized = true;
+      } catch (error) {
+        store.appendEvent(jobId, "ERROR", `FINALIZE FAILED (${status}): ${String((error as Error).message).slice(0, 120)}`);
+        throw error;
+      }
+    };    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
+    if (isCancelled(jobId) || job.status === "CANCELLED") { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); finalize("CANCELLED", "cancelled before start"); return; }
     try {
       store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
       store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
@@ -189,7 +190,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       finalize(status);
       store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}${status === "PARTIAL" ? ` (verify=${verify.result})` : ""}`);
     } catch (error) {
-      if (error instanceof CancelledError) return; // CANCELLED уже зафиксирован отменой
+      if (error instanceof CancelledError) { finalize("CANCELLED", "cancelled during execution"); return; }
       const message = String((error as Error).message ?? error).slice(0, 300);
       finalize("FAILED", message);
       store.appendEvent(jobId, "ERROR", `TASK FAILED: ${message}`);

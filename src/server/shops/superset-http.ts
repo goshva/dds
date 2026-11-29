@@ -41,6 +41,8 @@ export async function callWithRetry<T>(
     } catch (error) {
       const status = extractStatus(error);
       if (status !== null && AUTH_STATUS.has(status)) { options.events.push("ERROR", `${label}: HTTP ${status} — повтор запрещён`); throw new SupersetHttpError(status, label); }
+      // Исключение с HTTP-статусом классифицируется так же, как response: повтор только для RETRYABLE_STATUS.
+      if (status !== null && !RETRYABLE_STATUS.has(status)) { options.events.push("ERROR", `${label}: HTTP ${status} — повтор запрещён`); throw new SupersetHttpError(status, label); }
       if (attempt === options.attempts) { options.events.push("ERROR", `${label}: ${status === null ? "сетевой сбой" : `HTTP ${status}`} — попытки исчерпаны (${attempt})`); throw error instanceof SupersetHttpError ? error : new SupersetHttpError(status ?? 503, label); }
       registerRetry(context, stage, attempt, status ?? undefined);
       options.events.push("WARN", `runId=${context.runId} ${label}: ${status === null ? "сетевой сбой" : `HTTP ${status}`} — повтор ${attempt}/${options.attempts}`);

@@ -39,19 +39,16 @@ export class JobsStore {
   private readonly db: Database;
   constructor(path: string) { this.db = new Database(path, { create: true }); migrate(this.db); }
   close(): void { this.db.close(); }
-
   createJob(input: { id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number }): JobRecord {
     const createdAt = new Date().toISOString();
     this.db.query(`INSERT INTO extraction_jobs (id, shop_no, dataset_id, requested_from, requested_to, page_size, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?)`)
       .run(input.id, input.shopNo, input.datasetId, input.requestedFrom, input.requestedTo, input.pageSize, createdAt);
     return this.getJob(input.id)!;
   }
-
   getJob(id: string): JobRecord | null {
     const row = this.db.query(`SELECT * FROM extraction_jobs WHERE id = ?`).get(id) as Record<string, unknown> | null;
     return row ? mapJob(row) : null;
   }
-
   /** Атомарное создание: в одной транзакции проверяются все активные задания (без LIMIT) и вставляется новое. */
   createJobExclusive(input: { id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number }): { created: boolean; activeJobId: string | null } {
     const active = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
@@ -66,7 +63,15 @@ export class JobsStore {
     })();
     return { created, activeJobId };
   }
-
+  /** Атомарная финализация: retry_summary и терминальный статус фиксируются одной транзакцией. */
+  finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): void {
+    this.db.transaction(() => {
+      this.db.query(`DELETE FROM extraction_quality WHERE run_id = ? AND check_name = 'retry_summary'`).run(input.runId);
+      this.db.query(`INSERT INTO extraction_quality (run_id, check_name, status, expected_value, actual_value, details, created_at) VALUES (?, 'retry_summary', 'INFO', NULL, ?, ?, ?)`)
+        .run(input.runId, String(input.counters.totalRetries), JSON.stringify({ runId: input.runId, ...input.counters }), new Date().toISOString());
+      this.db.query(`UPDATE extraction_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ?`).run(input.status, new Date().toISOString(), input.errorMessage, input.runId);
+    })();
+  }
   /** Идемпотентная запись итоговой retry-статистики задания: повторные вызовы не создают дублей. */
   saveRetrySummary(runId: string, counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number }): void {
     this.db.transaction(() => {
@@ -74,11 +79,9 @@ export class JobsStore {
       this.saveQuality(runId, [{ name: "retry_summary", status: "INFO", details: { runId, ...counters } }]);
     })();
   }
-
   listJobs(limit = 50): JobRecord[] {
     return (this.db.query(`SELECT * FROM extraction_jobs ORDER BY created_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>).map(mapJob);
   }
-
   updateJob(id: string, patch: Partial<{ status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number; pagesCount: number; errorMessage: string | null }>): void {
     const map: Record<string, string> = { status: "status", startedAt: "started_at", finishedAt: "finished_at", rowsReceived: "rows_received", observationsCount: "observations_count", pagesCount: "pages_count", errorMessage: "error_message" };
     const fields: string[] = []; const values: Array<string | number | null> = [];
@@ -86,7 +89,6 @@ export class JobsStore {
     if (fields.length === 0) return;
     this.db.query(`UPDATE extraction_jobs SET ${fields.join(", ")} WHERE id = ?`).run(...values, id);
   }
-
   recoverInterrupted(): number {
     const stale = this.db.query(`SELECT id FROM extraction_jobs WHERE status IN ('QUEUED','PREFLIGHT','RUNNING','NORMALIZING','SAVING','VERIFYING')`).all() as Array<{ id: string }>;
     for (const job of stale) {
@@ -95,15 +97,12 @@ export class JobsStore {
     }
     return stale.length;
   }
-
   appendEvent(runId: string, level: "INFO" | "WARN" | "ERROR" | "SUCCESS", message: string): void {
     this.db.query(`INSERT INTO extraction_events (run_id, at, level, message) VALUES (?, ?, ?, ?)`).run(runId, new Date().toISOString(), level, message);
   }
-
   listEvents(runId: string, limit = 2000): Array<{ at: string; level: string; message: string }> {
     return this.db.query(`SELECT at, level, message FROM extraction_events WHERE run_id = ? ORDER BY id ASC LIMIT ?`).all(runId, limit) as Array<{ at: string; level: string; message: string }>;
   }
-
   /** Запись наблюдений в одной транзакции: либо все строки, либо ни одной (частичной записи не остаётся). */
   saveObservations(runId: string, shopNo: string, observations: NormalizedObservation[]): number {
     const insert = this.db.query(`INSERT OR IGNORE INTO shop_observations (run_id, shop_no, ts_ms, ts_iso, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered, observation_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -119,7 +118,6 @@ export class JobsStore {
     })();
     return inserted;
   }
-
   saveQuality(runId: string, checks: Array<{ name: string; status: string; expected?: unknown; actual?: unknown; details?: unknown }>): void {
     const createdAt = new Date().toISOString();
     const insert = this.db.query(`INSERT INTO extraction_quality (run_id, check_name, status, expected_value, actual_value, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
@@ -127,12 +125,10 @@ export class JobsStore {
       for (const check of checks) insert.run(runId, check.name, check.status, check.expected === undefined ? null : JSON.stringify(check.expected), check.actual === undefined ? null : JSON.stringify(check.actual), check.details === undefined ? null : JSON.stringify(check.details), createdAt);
     })();
   }
-
   listQuality(runId: string): Array<{ checkName: string; status: string; expected: string | null; actual: string | null; details: string | null }> {
     return (this.db.query(`SELECT check_name, status, expected_value, actual_value, details FROM extraction_quality WHERE run_id = ? ORDER BY id ASC`).all(runId) as Array<Record<string, string | null>>)
       .map((row) => ({ checkName: String(row.check_name), status: String(row.status), expected: row.expected_value, actual: row.actual_value, details: row.details }));
   }
-
   /** Независимое чтение + баланс строк + диапазон: PASS возможен только при полном наборе доказательств. */
   verifyStorage(runId: string, shopNo: string, expected: VerifyExpectation | null): VerifyResult {
     const base: VerifyResult = {
@@ -168,7 +164,6 @@ export class JobsStore {
     const expectedSet = new Set(expected.expectedHashes);
     const missingHashes = expected.expectedHashes.filter((hash) => !actualSet.has(hash)).length;
     const extraHashes = recomputedHashes.filter((hash) => !expectedSet.has(hash)).length;
-
     const balanceOk = expected.rowsReceived === expected.foreignRecords + expected.invalidOrRejectedRows + expected.normalized + expected.droppedDuplicates;
     const lower = expected.requestedFrom === null ? null : dayStartMs(expected.requestedFrom);
     const upper = expected.requestedTo === null ? null : dayEndMs(expected.requestedTo);
@@ -178,7 +173,6 @@ export class JobsStore {
     const hashSetMatches = missingHashes === 0 && extraHashes === 0 && recomputedHashes.length === expected.expectedHashes.length && sqliteDuplicates === 0 && recomputedMismatches === 0;
     const countsMatch = balanceOk && stored === expected.normalized && readBack === stored && expected.written === expected.normalized
       && expected.uniqueObservations === expected.normalized && sqliteForeign === 0 && sqliteDuplicates === 0 && boundsWithinRange && hashSetMatches;
-
     return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, missingHashes, extraHashes, recomputedMismatches, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
   }
 
