@@ -5,16 +5,16 @@ const asShopNo = (value: string): ShopNo => value as ShopNo;
 
 describe("STAGE 2.3 / PATCH A — normalizeShopNo", () => {
   test("строковые ID: обычные, trim, ведущие нули", () => {
-    expect(normalizeShopNo("8145")).toBe("8145");
-    expect(normalizeShopNo(" 8145 ")).toBe("8145");
-    expect(normalizeShopNo("08145")).toBe("08145");   // ведущие нули сохраняются
-    expect(normalizeShopNo("123")).toBe("123");
-    expect(normalizeShopNo("123456")).toBe("123456");
+    expect(normalizeShopNo("8145")).toBe(asShopNo("8145"));
+    expect(normalizeShopNo(" 8145 ")).toBe(asShopNo("8145"));
+    expect(normalizeShopNo("08145")).toBe(asShopNo("08145"));   // ведущие нули сохраняются
+    expect(normalizeShopNo("123")).toBe(asShopNo("123"));
+    expect(normalizeShopNo("123456")).toBe(asShopNo("123456"));
   });
 
   test("числовые ID: только безопасные целые", () => {
-    expect(normalizeShopNo(8145)).toBe("8145");
-    expect(normalizeShopNo(123)).toBe("123");
+    expect(normalizeShopNo(8145)).toBe(asShopNo("8145"));
+    expect(normalizeShopNo(123)).toBe(asShopNo("123"));
     expect(normalizeShopNo(Number.MAX_SAFE_INTEGER)).toBeNull(); // 16 знаков — вне политики длины
     expect(normalizeShopNo(81)).toBeNull();                      // короче 3 знаков
     expect(normalizeShopNo(1234567)).toBeNull();                 // длиннее 6 знаков
