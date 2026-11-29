@@ -3,6 +3,7 @@ import { Hono } from "hono";
 
 import { toErrorResponse } from "./api";
 import { apiRoutes } from "./routes";
+import { createMultiShopApi, MULTI_SHOP_DB_DEFAULT } from "./shops";
 
 const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 /** R2: точный allowlist origin — схема, хост и порт сверяются целиком. */
@@ -63,6 +64,15 @@ export function createApp() {
     await next();
   });
   app.route("/", apiRoutes);
+  // MULTI-SHOP-3: задания выгрузки магазинов. Целевая БД — forecasting.sqlite (миграции аддитивные).
+  // MULTI_SHOP_DISABLED=1 отключает монтирование (например, в тестах, чтобы не открывать рабочую БД).
+  if (process.env.MULTI_SHOP_DISABLED !== "1") {
+    try {
+      app.route("/", createMultiShopApi({ dbPath: MULTI_SHOP_DB_DEFAULT }).routes);
+    } catch (error) {
+      console.warn(`[multi-shop] модуль заданий недоступен: ${String((error as Error).message).slice(0, 160)}`);
+    }
+  }
   app.notFound((context) => {
     const eventId = crypto.randomUUID();
     console.error(`[dss-api] code=NOT_FOUND event=${eventId}`);

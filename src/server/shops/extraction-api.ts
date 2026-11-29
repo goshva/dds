@@ -1,0 +1,100 @@
+import { Hono } from "hono";
+import { ok, notAvailable } from "../api";
+import type { JobsStore } from "./jobs-store";
+import type { Runner, SourceAdapter, PreflightInput } from "./jobs-runner";
+
+export interface MultiShopApiDeps {
+  store: JobsStore;
+  runner: Runner;
+  adapter: SourceAdapter;
+  defaultPageSize?: number;
+  maxPages?: number;
+}
+
+const SHOP_RE = /^\d{3,6}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SOURCE = "multi_shop_jobs";
+
+/** Валидация параметров задания: shopNo обязателен, диапазон дат проверяется на backend. */
+export function validateJobInput(body: Record<string, unknown>): { ok: true; value: { shopNo: string; datasetId: number; from: string | null; to: string | null; pageSize: number } } | { ok: false; code: string } {
+  const shopNo = String(body.shopNo ?? "").trim();
+  if (!SHOP_RE.test(shopNo)) return { ok: false, code: "INVALID_SHOPNO" };
+  const datasetId = body.datasetId === undefined ? 3035 : Number(body.datasetId);
+  if (!Number.isInteger(datasetId) || datasetId <= 0) return { ok: false, code: "INVALID_DATASET" };
+  const from = body.from === undefined || body.from === null || body.from === "" ? null : String(body.from);
+  const to = body.to === undefined || body.to === null || body.to === "" ? null : String(body.to);
+  if (from !== null && !DATE_RE.test(from)) return { ok: false, code: "INVALID_FROM" };
+  if (to !== null && !DATE_RE.test(to)) return { ok: false, code: "INVALID_TO" };
+  if (from && to && from > to) return { ok: false, code: "INVALID_RANGE" };
+  const pageSize = body.pageSize === undefined ? 1000 : Number(body.pageSize);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 5000) return { ok: false, code: "INVALID_PAGE_SIZE" };
+  return { ok: true, value: { shopNo, datasetId, from, to, pageSize } };
+}
+
+export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
+  const app = new Hono();
+  const pageSizeDefault = deps.defaultPageSize ?? 1000;
+
+  app.post("/api/multi-shop/preflight", async (context) => {
+    const body = (await context.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const parsed = validateJobInput({ ...body, pageSize: body.pageSize ?? pageSizeDefault });
+    if (!parsed.ok) return context.json(notAvailable(parsed.code, SOURCE), 400);
+    const report = await deps.adapter.preflight(parsed.value as PreflightInput);
+    return context.json(ok(report, SOURCE));
+  });
+
+  app.post("/api/multi-shop/jobs", async (context) => {
+    const body = (await context.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const parsed = validateJobInput(body);
+    if (!parsed.ok) return context.json(notAvailable(parsed.code, SOURCE), 400);
+    const active = deps.store.listJobs(50).find((job) => job.shopNo === parsed.value.shopNo && ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"].includes(job.status));
+    if (active) return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
+    const id = deps.runner.createJob({ shopNo: parsed.value.shopNo, datasetId: parsed.value.datasetId, from: parsed.value.from, to: parsed.value.to, pageSize: parsed.value.pageSize });
+    void deps.runner.run(id);
+    return context.json(ok(deps.store.getJob(id), SOURCE), 201);
+  });
+
+  app.get("/api/multi-shop/jobs", (context) => context.json(ok({ jobs: deps.store.listJobs(Number(context.req.query("limit") ?? 50)) }, SOURCE)));
+
+  app.get("/api/multi-shop/jobs/:id", (context) => {
+    const job = deps.store.getJob(context.req.param("id"));
+    return job ? context.json(ok(job, SOURCE)) : context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+  });
+
+  app.get("/api/multi-shop/jobs/:id/events", (context) => {
+    const job = deps.store.getJob(context.req.param("id"));
+    if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+    return context.json(ok({ runId: job.id, status: job.status, events: deps.store.listEvents(job.id) }, SOURCE));
+  });
+
+  app.get("/api/multi-shop/jobs/:id/results", (context) => {
+    const job = deps.store.getJob(context.req.param("id"));
+    if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+    if (job.observationsCount === 0) return context.json(notAvailable(job.status === "NO_DATA" ? "NO_DATA" : "RESULTS_NOT_READY", SOURCE));
+    return context.json(ok({ job, observations: deps.store.readObservations(job.id, Number(context.req.query("limit") ?? 100)) }, SOURCE));
+  });
+
+  app.get("/api/multi-shop/jobs/:id/quality", (context) => {
+    const job = deps.store.getJob(context.req.param("id"));
+    if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+    const checks = deps.store.listQuality(job.id);
+    return checks.length > 0 ? context.json(ok({ runId: job.id, checks }, SOURCE)) : context.json(notAvailable("QUALITY_NOT_READY", SOURCE));
+  });
+
+  app.get("/api/multi-shop/jobs/:id/storage", (context) => {
+    const job = deps.store.getJob(context.req.param("id"));
+    if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+    if (job.status === "QUEUED" || job.status === "RUNNING" || job.status === "NORMALIZING") return context.json(notAvailable("STORAGE_NOT_READY", SOURCE));
+    return context.json(ok(deps.store.verifyStorage(job.id, job.shopNo, job.observationsCount), SOURCE));
+  });
+
+  app.post("/api/multi-shop/jobs/:id/cancel", (context) => {
+    const id = context.req.param("id");
+    const job = deps.store.getJob(id);
+    if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
+    const cancelled = deps.runner.cancel(id);
+    return cancelled ? context.json(ok({ runId: id, status: "CANCELLED" }, SOURCE)) : context.json(notAvailable("CANCEL_NOT_SUPPORTED", SOURCE));
+  });
+
+  return app;
+}
