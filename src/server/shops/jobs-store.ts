@@ -74,18 +74,6 @@ export class JobsStore {
     if (result.status === "FAILED_MARKED") { try { this.appendEvent(runId, "ERROR", `FINALIZATION FAILED: ${code}`); } catch { /* журнал недоступен */ } }
     return result;
   }
-  /** Аварийная best-effort фиксация: задание не должно зависнуть в активном статусе. Фиктивная summary не создаётся. */
-  markFinalizationFailed(runId: string, code: string): boolean {
-    const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
-    try {
-      const result = this.db.query(`UPDATE extraction_jobs SET status = 'FAILED', finished_at = ?, error_message = ? WHERE id = ? AND status NOT IN (${terminal.map(() => "?").join(", ")})`)
-        .run(new Date().toISOString(), `FINALIZATION_FAILED: ${code}`, runId, ...terminal);
-      try { this.appendEvent(runId, "ERROR", `FINALIZATION FAILED: ${code}`); } catch { /* журнал недоступен */ }
-      return Number(result.changes ?? 0) > 0;
-    } catch {
-      return false;
-    }
-  }
     listJobs(limit = 50): JobRecord[] {
     return (this.db.query(`SELECT * FROM extraction_jobs ORDER BY created_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>).map(mapJob);
   }
