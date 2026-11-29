@@ -3,8 +3,7 @@ import { loadConfig } from "../../config";
 import { SupersetClient } from "../../superset";
 import { SqlLabClient } from "../../phase1-6/client";
 import { normalizeObservation } from "./jobs-schema";
-import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAdapter } from "./jobs-runner";
-
+import type { FetchResult, PageResult, PreflightInput, PreflightReport, RetryEvent, SourceAdapter } from "./jobs-runner";
 const TIME_FIELD = "date_order";
 const SHOP_FIELD = "shopno";
 const METRICS = ["qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"];
@@ -14,10 +13,8 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const AUTH_STATUS = new Set([401, 403]);
 export const FAR_FUTURE = "2999-12-31";
 export const EPOCH_START = "1970-01-01";
-
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const simple = (column: string, aggregate: string, label: string) => ({ expressionType: "SIMPLE", column: { column_name: column }, aggregate, label });
-
 export interface HttpResponse { status: number; body: unknown }
 /** Транспорт внедряется для тестов: production-поведение не меняется, если транспорт не передан. */
 export interface HttpTransport { post(path: string, body: unknown): Promise<HttpResponse>; get(path: string): Promise<HttpResponse> }
@@ -29,7 +26,8 @@ export interface AdapterOptions {
   pauseMs?: number;
 }
 export interface RetryCounters { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number }
-
+/** Счётчики создаются на каждый контекст запуска: экземпляр адаптера не хранит общую статистику. */
+export function newRetryCounters(): RetryCounters { return { loginRetries: 0, metadataRetries: 0, fetchRetries: 0, totalRetries: 0 }; }
 export class SupersetHttpError extends Error {
   readonly status: number;
   readonly retryable: boolean;
@@ -38,7 +36,6 @@ export class SupersetHttpError extends Error {
 export class ChartApiError extends Error {
   constructor(label: string) { super(`CHART_API_ERROR (${label})`); this.name = "ChartApiError"; }
 }
-
 /** Календарная проверка ISO: невозможные даты (2026-02-31, 2026-13-01) и время (25:00) отклоняются. */
 export function isRealIsoDateTime(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(value);
@@ -55,8 +52,7 @@ export function isRealIsoDateTime(value: string): boolean {
 export function parseTimestamp(value: unknown): { ms: number | null; format: "iso" | "epoch_ms" | "invalid" | "missing" } {
   if (value === null || value === undefined || value === "") return { ms: null, format: "missing" };
   if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) return { ms: null, format: "invalid" };
-    if (value < 1e12) return { ms: null, format: "invalid" }; // epoch seconds не подтверждены источником
+    if (!Number.isFinite(value) || value <= 0 || value < 1e12) return { ms: null, format: "invalid" };
     const date = new Date(value);
     return Number.isNaN(date.getTime()) || Math.abs(value) > 8.64e15 ? { ms: null, format: "invalid" } : { ms: value, format: "epoch_ms" };
   }
@@ -89,26 +85,31 @@ function defaultTransport(cfg: ReturnType<typeof loadConfig>): HttpTransport {
   };
 }
 
-export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapter & { counters(): RetryCounters } {
+function chartRows(body: unknown): Array<Record<string, unknown>> {
+  const result = (body as { result?: Array<{ data?: Array<Record<string, unknown>>; errors?: unknown[] }> })?.result?.[0];
+  if (result?.errors && result.errors.length > 0) throw new ChartApiError("result.errors");
+  return result?.data ?? [];
+}
+
+export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapter {
   const cfg = loadConfig();
   const events = options.events ?? { push: () => {} };
   const transport = options.transport ?? defaultTransport(cfg);
   const sleep = options.sleep ?? realSleep;
   const pauseMs = options.pauseMs ?? PAUSE_MS;
   const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const counters: RetryCounters = { loginRetries: 0, metadataRetries: 0, fetchRetries: 0, totalRetries: 0 };
 
-  async function call<T>(label: string, bucket: "login" | "metadata" | "fetch", request: () => Promise<HttpResponse>, validate: (body: unknown) => T): Promise<T> {
+  /** Счётчики принадлежат конкретному вызову (контексту запуска) и не шарятся между заданиями. */
+  async function call<T>(label: string, bucket: "login" | "metadata" | "fetch", counters: RetryCounters, runId: string | undefined, onRetry: ((event: RetryEvent) => void) | undefined, request: () => Promise<HttpResponse>, validate: (body: unknown) => T): Promise<T> {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let response: HttpResponse;
       try {
         response = await request();
       } catch (error) {
-        // Сетевые сбои считаются временными: повтор с backoff, но не бесконечно.
         if (attempt === maxAttempts) { events.push("ERROR", `${label}: сетевой сбой — попытки исчерпаны (${attempt})`); throw error; }
-        if (bucket === "login") counters.loginRetries++; else if (bucket === "metadata") counters.metadataRetries++; else counters.fetchRetries++;
-        counters.totalRetries++;
-        events.push("WARN", `${label}: сетевой сбой — повтор ${attempt}/${maxAttempts}`);
+        counters[`${bucket}Retries` as "loginRetries" | "metadataRetries" | "fetchRetries"]++; counters.totalRetries++;
+        onRetry?.({ stage: bucket, attempt });
+        events.push("WARN", `runId=${runId ?? "n/a"} ${label}: сетевой сбой — повтор ${attempt}/${maxAttempts}`);
         await sleep(Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 250));
         continue;
       }
@@ -117,22 +118,22 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
       if (AUTH_STATUS.has(response.status)) { events.push("ERROR", `${label}: HTTP ${response.status} — повтор запрещён`); throw error; }
       const retryable = RETRYABLE_STATUS.has(response.status);
       if (!retryable || attempt === maxAttempts) { events.push("ERROR", `${label}: HTTP ${response.status} — попытки исчерпаны (${attempt})`); throw error; }
-      if (bucket === "login") counters.loginRetries++; else if (bucket === "metadata") counters.metadataRetries++; else counters.fetchRetries++;
-      counters.totalRetries++;
-      events.push("WARN", `${label}: HTTP ${response.status} — повтор ${attempt}/${maxAttempts}`);
+      counters[`${bucket}Retries` as "loginRetries" | "metadataRetries" | "fetchRetries"]++; counters.totalRetries++;
+      onRetry?.({ stage: bucket, attempt, status: response.status });
+      events.push("WARN", `runId=${runId ?? "n/a"} ${label}: HTTP ${response.status} — повтор ${attempt}/${maxAttempts}`);
       await sleep(Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 250));
     }
     throw new Error("unreachable");
   }
 
   return {
-    counters: () => ({ ...counters }),
-
-    async preflight(input): Promise<PreflightReport> {
-      const detail = await call("dataset-detail", "metadata", () => transport.get(`/api/v1/dataset/${input.datasetId}`), (body) => body as { result?: { columns?: Array<{ column_name: string }> } });
+    async preflight(input, opts): Promise<PreflightReport> {
+      const counters = newRetryCounters();
+      const runId = opts?.runId;
+      const detail = await call("dataset-detail", "metadata", counters, runId, opts?.onRetry, () => transport.get(`/api/v1/dataset/${input.datasetId}`), (body) => body as { result?: { columns?: Array<{ column_name: string }> } });
       const columns = (detail?.result?.columns ?? []).map((column) => column.column_name);
       const missingFields = [SHOP_FIELD, TIME_FIELD, ...METRICS].filter((field) => !columns.includes(field));
-      const totals = await call(`preflight-totals`, "fetch", () => transport.post("/api/v1/chart/data", {
+      const totals = await call("preflight-totals", "fetch", counters, runId, opts?.onRetry, () => transport.post("/api/v1/chart/data", {
         datasource: { id: input.datasetId, type: "table" },
         queries: [{ filters: periodFilters(input), metrics: [simple(SHOP_FIELD, "COUNT", "rows_total"), simple(TIME_FIELD, "COUNT_DISTINCT", "marks"), simple(TIME_FIELD, "MIN", "first_ts"), simple(TIME_FIELD, "MAX", "last_ts")], row_limit: 5 }],
         result_format: "json", result_type: "full",
@@ -152,13 +153,16 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
     },
 
     async fetch(input, opts): Promise<FetchResult> {
+      const counters = newRetryCounters();
+      const runId = opts.runId;
+      const onRetry = opts.onRetry;
       const pages: PageResult[] = [];
       const observations: FetchResult["observations"] = [];
       let foreignRecords = 0; let invalidTimestamps = 0; let missingTimestamps = 0; let droppedDuplicates = 0; let invalidOrRejectedRows = 0; let paginationComplete = false;
       const seen = new Set<string>();
       for (let page = 1; page <= opts.maxPages; page++) {
         if (opts.isCancelled?.()) break;
-        const rows = await call(`page-${page}`, "fetch", () => transport.post("/api/v1/chart/data", {
+        const rows = await call(`page-${page}`, "fetch", counters, runId, onRetry, () => transport.post("/api/v1/chart/data", {
           datasource: { id: input.datasetId, type: "table" },
           queries: [{ filters: periodFilters(input), metrics: [simple(SHOP_FIELD, "COUNT", "rows_total"), ...METRICS.map((metric) => simple(metric, "SUM", `sum_${metric}`))], groupby: [SHOP_FIELD, TIME_FIELD], orderby: [[TIME_FIELD, true]], row_limit: opts.pageSize, row_offset: (page - 1) * opts.pageSize }],
           result_format: "json", result_type: "full",
@@ -167,13 +171,11 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
         opts.onPage({ page, rows: rows.length });
         for (const row of rows) {
           if (String(row[SHOP_FIELD] ?? "") !== input.shopNo && row[SHOP_FIELD] !== Number(input.shopNo)) { foreignRecords++; continue; }
-          // Каждая строка относится ровно к одной категории: rejected-строки не попадают в observations (нет двойного учёта).
           const parsed = parseTimestamp(row[TIME_FIELD]);
           if (parsed.format === "missing") { missingTimestamps++; invalidOrRejectedRows++; continue; }
           if (parsed.format === "invalid") { invalidTimestamps++; invalidOrRejectedRows++; continue; }
           const metrics = Object.fromEntries(METRICS.map((metric) => { const value = row[`sum_${metric}`]; return [metric, value === null || value === undefined ? null : Number(value)]; }));
           const observation = { tsMs: parsed.ms, tsIso: parsed.ms === null ? null : new Date(parsed.ms).toISOString(), rowsTotal: row.rows_total === null || row.rows_total === undefined ? null : Number(row.rows_total), metrics };
-          // Ключ дедупликации — та же нормализация, что и в SQLite (единый алгоритм идентичности наблюдения).
           const key = normalizeObservation(input.shopNo, observation);
           if (seen.has(key)) { droppedDuplicates++; continue; }
           seen.add(key);
@@ -182,15 +184,14 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
         if (rows.length < opts.pageSize) { paginationComplete = true; break; }
       }
       const uniqueTimestamps = new Set(observations.map((observation) => observation.tsMs)).size;
-      return { pages, rowsReceived: pages.reduce((total, entry) => total + entry.rows, 0), observations, foreignRecords, retries: counters.fetchRetries, paginationComplete, countsConsistent: uniqueTimestamps === observations.length, uniqueTimestamps, droppedDuplicates, invalidTimestamps, missingTimestamps, invalidOrRejectedRows };
+      return {
+        pages, rowsReceived: pages.reduce((total, entry) => total + entry.rows, 0), observations, foreignRecords,
+        retries: counters.totalRetries, paginationComplete, countsConsistent: uniqueTimestamps === observations.length, uniqueTimestamps,
+        droppedDuplicates, invalidTimestamps, missingTimestamps, invalidOrRejectedRows,
+        loginRetries: counters.loginRetries, metadataRetries: counters.metadataRetries, fetchRetries: counters.fetchRetries,
+      };
     },
   };
-}
-
-function chartRows(body: unknown): Array<Record<string, unknown>> {
-  const result = (body as { result?: Array<{ data?: Array<Record<string, unknown>>; errors?: unknown[] }> })?.result?.[0];
-  if (result?.errors && result.errors.length > 0) throw new ChartApiError("result.errors");
-  return result?.data ?? [];
 }
 
 export const MULTI_SHOP_DB_DEFAULT = resolve(process.env.MULTI_SHOP_DB ?? "data/forecast/forecasting.sqlite");

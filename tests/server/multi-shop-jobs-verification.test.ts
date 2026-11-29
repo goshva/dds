@@ -7,6 +7,7 @@ import { JobsStore, type NormalizedObservation, type VerifyExpectation } from ".
 import { observationHash, normalizeObservation } from "../../src/server/shops/jobs-schema";
 import { createRunner, type SourceAdapter } from "../../src/server/shops/jobs-runner";
 import { createSupersetAdapter, parseTimestamp, SupersetHttpError, ChartApiError, type HttpTransport } from "../../src/server/shops/superset-adapter";
+import type { RetryEvent } from "../../src/server/shops/jobs-runner";
 const dirs: string[] = [];
 function tempDb(): string { const dir = mkdtempSync(join(tmpdir(), "ms3v-")); dirs.push(dir); return join(dir, "t.sqlite"); }
 afterEach(() => { while (dirs.length) { try { rmSync(dirs.pop()!, { recursive: true, force: true }); } catch { /* БД удерживается */ } } });
@@ -135,8 +136,10 @@ describe("2.2.1 retry policy: фактические вызовы транспо
   const run = async (sequence: Array<{ status: number; body?: unknown } | Error>) => {
     const counter = { calls: 0 };
     const adapter = createSupersetAdapter({ transport: transportWith(sequence, counter), sleep: async () => {}, pauseMs: 0 });
-    try { await adapter.preflight({ shopNo: "8145", datasetId: 3035, from: null, to: null }); return { status: "ok" as const, calls: counter.calls, counters: adapter.counters() }; }
-    catch (error) { return { status: "error" as const, calls: counter.calls, error: String((error as Error).message), counters: adapter.counters() }; }
+    const events: RetryEvent[] = [];
+    const tally = () => ({ loginRetries: events.filter((event) => event.stage === "login").length, metadataRetries: events.filter((event) => event.stage === "metadata").length, fetchRetries: events.filter((event) => event.stage === "fetch").length, totalRetries: events.length });
+    try { await adapter.preflight({ shopNo: "8145", datasetId: 3035, from: null, to: null }, { runId: "run-test", onRetry: (event) => events.push(event) }); return { status: "ok" as const, calls: counter.calls, counters: tally() }; }
+    catch (error) { return { status: "error" as const, calls: counter.calls, error: String((error as Error).message), counters: tally() }; }
   };
   test("200 → 2 вызова; 400/401/403 → 1 вызов без повторов", async () => {
     expect((await run([{ status: 200, body: columns }, { status: 200, body: okBody }])).calls).toBe(2);

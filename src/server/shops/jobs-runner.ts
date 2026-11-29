@@ -30,12 +30,17 @@ export interface FetchResult {
   invalidTimestamps: number;
   missingTimestamps: number;
   invalidOrRejectedRows: number;
+  loginRetries?: number;
+  metadataRetries?: number;
+  fetchRetries?: number;
 }
+
+export interface RetryEvent { stage: "login" | "metadata" | "fetch"; attempt: number; status?: number }
 
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
 export interface SourceAdapter {
-  preflight(input: PreflightInput): Promise<PreflightReport>;
-  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean }): Promise<FetchResult>;
+  preflight(input: PreflightInput, options?: { runId?: string; onRetry?: (event: RetryEvent) => void }): Promise<PreflightReport>;
+  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean; runId?: string; onRetry?: (event: RetryEvent) => void }): Promise<FetchResult>;
 }
 
 export interface RunOptions { pageSize: number; maxPages: number }
@@ -110,7 +115,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
     try {
       store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
       store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
-      const report = await adapter.preflight(input);
+      const report = await adapter.preflight(input, { runId: jobId, onRetry: (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`) });
       assertActive(jobId, "PREFLIGHT");
       store.appendEvent(jobId, report.sourceAvailable ? "SUCCESS" : "WARN", `PREFLIGHT: ${report.sourceAvailable ? "OK" : "SOURCE UNAVAILABLE"} totalRows=${report.totalRawRows} marks=${report.uniqueTimestamps}`);
       if (!report.sourceAvailable) { store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: "SOURCE_NOT_AVAILABLE" }); store.appendEvent(jobId, "ERROR", "SOURCE_NOT_AVAILABLE"); return; }
@@ -119,6 +124,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       const fetched = await adapter.fetch(input, {
         pageSize: job.pageSize,
         maxPages: options.maxPages,
+        runId: jobId,
+        onRetry: (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`),
         isCancelled: () => isCancelled(jobId),
         onPage: (page) => { if (isCancelled(jobId)) throw new CancelledError(); store.appendEvent(jobId, "INFO", `PAGE ${page.page}: ${page.rows} ROWS`); },
       });
@@ -164,7 +171,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
         { name: "timestamps_valid", status: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0 ? "PASS" : "FAIL", expected: 0, actual: fetched.invalidTimestamps + fetched.missingTimestamps },
         { name: "counts_consistent", status: fetched.countsConsistent ? "PASS" : "WARN", expected: fetched.uniqueTimestamps, actual: fetched.observations.length },
         { name: "pagination_complete", status: fetched.paginationComplete ? "PASS" : "PARTIAL", expected: true, actual: fetched.paginationComplete },
-        { name: "retries", status: "INFO", expected: 0, actual: fetched.retries },
+        { name: "retries", status: "INFO", expected: 0, actual: fetched.retries, details: { loginRetries: fetched.loginRetries ?? 0, metadataRetries: fetched.metadataRetries ?? 0, fetchRetries: fetched.fetchRetries ?? 0, runId: jobId } },
       ]);
 
       const timestampsOk = fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0;
