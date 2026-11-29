@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from "./jobs-schema";
+import { finalizeJobInDb, markFinalizationFailedInDb, type FailureMarkResult, type FinalizeOutcome } from "./jobs-finalize";
 export interface NormalizedObservation {
   tsMs: number | null;
   tsIso: string | null;
@@ -63,22 +64,15 @@ export class JobsStore {
     })();
     return { created, activeJobId };
   }
-  /** Атомарная финализация: проверка терминальности, summary и статус — в одной транзакции. */
-  finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): "FINALIZED" | "JOB_ALREADY_FINALIZED" | "UNKNOWN_JOB" {
-    const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
-    let outcome: "FINALIZED" | "JOB_ALREADY_FINALIZED" | "UNKNOWN_JOB" = "UNKNOWN_JOB";
-    this.db.transaction(() => {
-      const row = this.db.query(`SELECT status FROM extraction_jobs WHERE id = ?`).get(input.runId) as { status: string } | null;
-      if (!row) { outcome = "UNKNOWN_JOB"; return; }
-      if (terminal.includes(row.status)) { outcome = "JOB_ALREADY_FINALIZED"; return; }
-      this.db.query(`DELETE FROM extraction_quality WHERE run_id = ? AND check_name = 'retry_summary'`).run(input.runId);
-      this.db.query(`INSERT INTO extraction_quality (run_id, check_name, status, expected_value, actual_value, details, created_at) VALUES (?, 'retry_summary', 'INFO', NULL, ?, ?, ?)`)
-        .run(input.runId, String(input.counters.totalRetries), JSON.stringify({ runId: input.runId, ...input.counters }), new Date().toISOString());
-      this.db.query(`UPDATE extraction_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ? AND status NOT IN (${terminal.map(() => "?").join(", ")})`)
-        .run(input.status, new Date().toISOString(), input.errorMessage, input.runId, ...terminal);
-      outcome = "FINALIZED";
-    })();
-    return outcome;
+  /** Штатная финализация (см. jobs-finalize.ts): атомарная проверка терминальности, summary и статус. */
+  finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): FinalizeOutcome {
+    return finalizeJobInDb(this.db, input);
+  }
+  /** Аварийная фиксация FAILED без фиктивной summary; результат типизирован. */
+  markFinalizationFailed(runId: string, code: string): FailureMarkResult {
+    const result = markFinalizationFailedInDb(this.db, runId, code);
+    if (result.status === "FAILED_MARKED") { try { this.appendEvent(runId, "ERROR", `FINALIZATION FAILED: ${code}`); } catch { /* журнал недоступен */ } }
+    return result;
   }
   /** Аварийная best-effort фиксация: задание не должно зависнуть в активном статусе. Фиктивная summary не создаётся. */
   markFinalizationFailed(runId: string, code: string): boolean {

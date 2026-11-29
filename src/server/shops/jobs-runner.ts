@@ -47,6 +47,7 @@ export interface Runner {
   createJobId(): string;
   run(jobId: string): Promise<void>;
   cancel(jobId: string): boolean;
+  finalizationErrors(): string[];
   pending(): number;
 }
 const ACTIVE_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
@@ -57,6 +58,7 @@ export class CancelledError extends Error {
 export function createRunner(store: JobsStore, adapter: SourceAdapter, options: RunOptions): Runner {
   let chain: Promise<void> = Promise.resolve();
   let queued = 0;
+  const finalizationErrors: string[] = [];
   const cancelled = new Set<string>();
   function isCancelled(jobId: string): boolean { return cancelled.has(jobId); }
   function assertActive(jobId: string, stage: string): void {
@@ -93,6 +95,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       return true;
     },
     pending() { return queued; },
+    finalizationErrors: () => [...finalizationErrors],
   };
   async function execute(jobId: string): Promise<void> {
     const job = store.getJob(jobId);
