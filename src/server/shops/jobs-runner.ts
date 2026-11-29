@@ -1,6 +1,7 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
 import { normalizeObservation, observationHash } from "./jobs-schema";
 import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
+import { createFinalizer } from "./jobs-runner-finalize";
 import { FinalizationError } from "./jobs-finalize";
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
 export interface PreflightReport {
@@ -97,39 +98,9 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
     const job = store.getJob(jobId);
     if (!job) return;
     const context = createRetryContext(jobId, (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`));
-    let finalized = false;
-    const finalize = (status: "SUCCESS" | "PARTIAL" | "NO_DATA" | "FAILED" | "CANCELLED" | "INTERRUPTED", errorMessage?: string): void => {
-      if (finalized) return;
-      let outcome: "FINALIZED" | "JOB_ALREADY_FINALIZED" | "UNKNOWN_JOB" = "UNKNOWN_JOB";
-      try {
-        outcome = store.finalizeJob({ runId: jobId, status, errorMessage: errorMessage ?? null, counters: context.counters });
-      } catch (error) {
-        const mark = store.markFinalizationFailed(jobId, "RETRY_SUMMARY_PERSISTENCE_ERROR");
-        if (mark.status === "FAILED_MARKED" || mark.status === "ALREADY_TERMINAL") finalized = true;
-        const diagnostic = mark.status === "PERSISTENCE_UNAVAILABLE"
-          ? `runId=${jobId} stage=${status} finalization failed: persisted status cannot be guaranteed (${mark.errorCode})`
-          : `runId=${jobId} stage=${status} finalization failed: emergency=${mark.status}`;
-        finalizationErrors.push(diagnostic);
-        try { store.appendEvent(jobId, "ERROR", diagnostic.slice(0, 240)); } catch { /* журнал недоступен */ }
-        throw new FinalizationError(diagnostic);
-      }
-      if (outcome === "UNKNOWN_JOB") {
-        const diagnostic = `runId=${jobId} stage=${status} finalization failed: UNKNOWN_JOB`;
-        finalizationErrors.push(diagnostic);
-        throw new FinalizationError(diagnostic);
-      }
-      if (outcome === "JOB_ALREADY_FINALIZED") {
-        finalized = true;
-        try { store.appendEvent(jobId, "WARN", `FINALIZE SKIPPED: задание уже терминально (${store.getJob(jobId)?.status ?? "unknown"})`); } catch { /* журнал недоступен */ }
-        return;
-      }
-      finalized = true;
-      try {
-        store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
-      } catch (eventError) {
-        try { store.appendEvent(jobId, "WARN", `RETRY SUMMARY EVENT FAILED: ${String((eventError as Error).message).slice(0, 120)}`); } catch { /* журнал недоступен */ }
-      }
-    };    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
+    const state = { finalized: false };
+    const finalize = createFinalizer({ store, jobId, counters: context.counters, errors: finalizationErrors, state });
+    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
     if (["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"].includes(job.status)) { store.appendEvent(jobId, "INFO", `TASK SKIPPED: уже терминально (${job.status})`); return; }
     if (isCancelled(jobId)) { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); finalize("CANCELLED", "cancelled before start"); return; }
     try {
