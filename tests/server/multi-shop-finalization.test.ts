@@ -7,8 +7,13 @@ import { JobsStore, type NormalizedObservation } from "../../src/server/shops/jo
 import { createRunner, type SourceAdapter } from "../../src/server/shops/jobs-runner";
 
 const dirs: string[] = [];
+/** Реестр восстановлений временных подмен: снимаются в afterEach даже при падении assert. */
+const restores: Array<() => void> = [];
 function tempDb(): string { const dir = mkdtempSync(join(tmpdir(), "ms3f-")); dirs.push(dir); return join(dir, "t.sqlite"); }
-afterEach(() => { while (dirs.length) { try { rmSync(dirs.pop()!, { recursive: true, force: true }); } catch { /* БД удерживается */ } } });
+afterEach(() => {
+  while (restores.length) { try { restores.pop()!(); } catch { /* восстановление не критично */ } }
+  while (dirs.length) { try { rmSync(dirs.pop()!, { recursive: true, force: true }); } catch { /* БД удерживается */ } }
+});
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const TERMINAL = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
 
@@ -41,7 +46,7 @@ const summaryDetails = (path: string, runId: string): Record<string, unknown> | 
 };
 const blockSummaryTrigger = (path: string): void => {
   const db = openRaw(path);
-  db.exec(`CREATE TRIGGER block_retry_summary BEFORE INSERT ON extraction_quality WHEN NEW.check_name = 'retry_summary' BEGIN SELECT RAISE(ABORT, 'RETRY_SUMMARY_BLOCKED'); END;`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS block_retry_summary BEFORE INSERT ON extraction_quality WHEN NEW.check_name = 'retry_summary' BEGIN SELECT RAISE(ABORT, 'RETRY_SUMMARY_BLOCKED'); END;`);
   db.close();
 };
 
@@ -52,6 +57,7 @@ describe("ITERATION 1 — финализация: F1, F2 (аварийный п�
     const runner = createRunner(store, adapter(fixtures(3)), { pageSize: 100, maxPages: 2 });
     const id = runner.createJob({ shopNo: "8145", datasetId: 3035, from: null, to: null, pageSize: 100 });
     const original = store.appendEvent.bind(store);
+    restores.push(() => { store.appendEvent = original; }); // гарантированное снятие мока (afterEach)
     let injected = false;
     store.appendEvent = ((runId: string, level: "INFO" | "WARN" | "ERROR" | "SUCCESS", message: string): void => {
       if (!injected && message.startsWith("RETRY SUMMARY")) { injected = true; throw new Error("EVENT_LOG_WRITE_FAILED"); }
