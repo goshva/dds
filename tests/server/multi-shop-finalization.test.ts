@@ -104,7 +104,7 @@ describe("ITERATION 1 — финализация: F1, F2 (аварийный п�
     const store = new JobsStore(path);
     blockSummaryTrigger(path);
     const originalMark = store.markFinalizationFailed.bind(store);
-    store.markFinalizationFailed = (() => false) as typeof store.markFinalizationFailed; // SQLite «недоступна»
+    store.markFinalizationFailed = (() => ({ status: "PERSISTENCE_UNAVAILABLE", errorCode: "TEST" })) as typeof store.markFinalizationFailed;
     const runner = createRunner(store, adapter(fixtures(1)), { pageSize: 100, maxPages: 2 });
     const id = runner.createJob({ shopNo: "8145", datasetId: 3035, from: null, to: null, pageSize: 100 });
     await runner.run(id);
