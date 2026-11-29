@@ -29,6 +29,7 @@ export interface FetchResult {
   droppedDuplicates: number;
   invalidTimestamps: number;
   missingTimestamps: number;
+  invalidOrRejectedRows: number;
 }
 
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
@@ -41,6 +42,7 @@ export interface RunOptions { pageSize: number; maxPages: number }
 
 export interface Runner {
   createJob(input: PreflightInput & { pageSize: number }): string;
+  createJobId(): string;
   run(jobId: string): Promise<void>;
   cancel(jobId: string): boolean;
   pending(): number;
@@ -68,6 +70,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
   }
 
   return {
+    createJobId() { return `ms3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`; },
+
     createJob(input) {
       const id = `ms3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       store.createJob({ id, shopNo: input.shopNo, datasetId: input.datasetId, requestedFrom: input.from, requestedTo: input.to, pageSize: input.pageSize });
@@ -141,21 +145,21 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       const verify = store.verifyStorage(jobId, job.shopNo, {
         rowsReceived: fetched.rowsReceived,
         foreignRecords: fetched.foreignRecords,
-        invalidOrRejectedRows: fetched.invalidTimestamps + fetched.missingTimestamps,
+        invalidOrRejectedRows: fetched.invalidOrRejectedRows,
         normalized: fetched.observations.length,
         uniqueObservations: uniqueHashes.size,
         droppedDuplicates: fetched.droppedDuplicates,
         written: inserted,
         requestedFrom: job.requestedFrom,
         requestedTo: job.requestedTo,
+        expectedHashes: [...uniqueHashes],
       });
       store.appendEvent(jobId, verify.result === "SQLITE_VERIFY_PASS" ? "SUCCESS" : verify.result === "VERIFICATION_INCOMPLETE" ? "WARN" : "ERROR", `SQLITE VERIFY: ${verify.result} stored=${verify.stored} readBack=${verify.readBack} foreign=${verify.sqliteForeign} duplicates=${verify.sqliteDuplicates} balance=${verify.balanceOk} bounds=${verify.boundsWithinRange}`);
       store.saveQuality(jobId, [
         { name: "counts_match", status: verify.countsMatch ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.stored },
-        { name: "row_balance", status: verify.balanceOk ? "PASS" : "FAIL", expected: fetched.rowsReceived, actual: fetched.foreignRecords + fetched.invalidTimestamps + fetched.missingTimestamps + fetched.observations.length + fetched.droppedDuplicates },
-        { name: "shop_isolation", status: verify.sqliteForeign === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.sqliteForeign },
-        { name: "no_duplicates", status: verify.sqliteDuplicates === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.sqliteDuplicates },
-        { name: "hash_set", status: verify.hashSetMatches ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.sqliteUniqueHashes },
+        { name: "row_balance", status: verify.balanceOk ? "PASS" : "FAIL", expected: fetched.rowsReceived, actual: fetched.foreignRecords + fetched.invalidOrRejectedRows + fetched.observations.length + fetched.droppedDuplicates },
+        { name: "hash_set", status: verify.hashSetMatches ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.sqliteUniqueHashes, details: { missingHashes: verify.missingHashes, extraHashes: verify.extraHashes } },
+        { name: "verification", status: verify.result, expected: null, actual: null, details: verify },
         { name: "time_bounds", status: verify.boundsWithinRange ? "PASS" : "FAIL", expected: `${job.requestedFrom ?? "—"}..${job.requestedTo ?? "—"}`, actual: `${verify.firstTs ?? "—"}..${verify.lastTs ?? "—"}` },
         { name: "timestamps_valid", status: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0 ? "PASS" : "FAIL", expected: 0, actual: fetched.invalidTimestamps + fetched.missingTimestamps },
         { name: "counts_consistent", status: fetched.countsConsistent ? "PASS" : "WARN", expected: fetched.uniqueTimestamps, actual: fetched.observations.length },

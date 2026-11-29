@@ -39,6 +39,18 @@ export class ChartApiError extends Error {
   constructor(label: string) { super(`CHART_API_ERROR (${label})`); this.name = "ChartApiError"; }
 }
 
+/** Календарная проверка ISO: невозможные даты (2026-02-31, 2026-13-01) и время (25:00) отклоняются. */
+export function isRealIsoDateTime(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(value);
+  if (!match) return false;
+  const [, year, month, day, hours, minutes, seconds] = match;
+  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (date.getUTCFullYear() !== Number(year) || date.getUTCMonth() !== Number(month) - 1 || date.getUTCDate() !== Number(day)) return false;
+  if (hours === undefined) return true;
+  if (Number(hours) > 23 || Number(minutes) > 59) return false;
+  return seconds === undefined || Number(seconds) <= 59;
+}
+
 /** Формат date_order подтверждён фактическими данными: epoch milliseconds. Секунды не подтверждены и отклоняются. */
 export function parseTimestamp(value: unknown): { ms: number | null; format: "iso" | "epoch_ms" | "invalid" | "missing" } {
   if (value === null || value === undefined || value === "") return { ms: null, format: "missing" };
@@ -50,7 +62,7 @@ export function parseTimestamp(value: unknown): { ms: number | null; format: "is
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) return { ms: null, format: "invalid" };
+    if (!isRealIsoDateTime(trimmed)) return { ms: null, format: "invalid" };
     const ms = Date.parse(trimmed);
     return Number.isNaN(ms) ? { ms: null, format: "invalid" } : { ms, format: "iso" };
   }
@@ -142,7 +154,7 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
     async fetch(input, opts): Promise<FetchResult> {
       const pages: PageResult[] = [];
       const observations: FetchResult["observations"] = [];
-      let foreignRecords = 0; let invalidTimestamps = 0; let missingTimestamps = 0; let droppedDuplicates = 0; let paginationComplete = false;
+      let foreignRecords = 0; let invalidTimestamps = 0; let missingTimestamps = 0; let droppedDuplicates = 0; let invalidOrRejectedRows = 0; let paginationComplete = false;
       const seen = new Set<string>();
       for (let page = 1; page <= opts.maxPages; page++) {
         if (opts.isCancelled?.()) break;
@@ -155,9 +167,10 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
         opts.onPage({ page, rows: rows.length });
         for (const row of rows) {
           if (String(row[SHOP_FIELD] ?? "") !== input.shopNo && row[SHOP_FIELD] !== Number(input.shopNo)) { foreignRecords++; continue; }
+          // Каждая строка относится ровно к одной категории: rejected-строки не попадают в observations (нет двойного учёта).
           const parsed = parseTimestamp(row[TIME_FIELD]);
-          if (parsed.format === "missing") missingTimestamps++;
-          if (parsed.format === "invalid") invalidTimestamps++;
+          if (parsed.format === "missing") { missingTimestamps++; invalidOrRejectedRows++; continue; }
+          if (parsed.format === "invalid") { invalidTimestamps++; invalidOrRejectedRows++; continue; }
           const metrics = Object.fromEntries(METRICS.map((metric) => { const value = row[`sum_${metric}`]; return [metric, value === null || value === undefined ? null : Number(value)]; }));
           const observation = { tsMs: parsed.ms, tsIso: parsed.ms === null ? null : new Date(parsed.ms).toISOString(), rowsTotal: row.rows_total === null || row.rows_total === undefined ? null : Number(row.rows_total), metrics };
           // Ключ дедупликации — та же нормализация, что и в SQLite (единый алгоритм идентичности наблюдения).
@@ -169,7 +182,7 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
         if (rows.length < opts.pageSize) { paginationComplete = true; break; }
       }
       const uniqueTimestamps = new Set(observations.map((observation) => observation.tsMs)).size;
-      return { pages, rowsReceived: pages.reduce((total, entry) => total + entry.rows, 0), observations, foreignRecords, retries: counters.fetchRetries, paginationComplete, countsConsistent: uniqueTimestamps === observations.length, uniqueTimestamps, droppedDuplicates, invalidTimestamps, missingTimestamps };
+      return { pages, rowsReceived: pages.reduce((total, entry) => total + entry.rows, 0), observations, foreignRecords, retries: counters.fetchRetries, paginationComplete, countsConsistent: uniqueTimestamps === observations.length, uniqueTimestamps, droppedDuplicates, invalidTimestamps, missingTimestamps, invalidOrRejectedRows };
     },
   };
 }

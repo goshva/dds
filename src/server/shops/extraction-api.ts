@@ -56,9 +56,12 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     const body = (await context.req.json().catch(() => ({}))) as Record<string, unknown>;
     const parsed = validateJobInput(body);
     if (!parsed.ok) return context.json(notAvailable(parsed.code, SOURCE), 400);
-    const active = deps.store.listJobs(50).find((job) => job.shopNo === parsed.value.shopNo && ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"].includes(job.status));
-    if (active) return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
-    const id = deps.runner.createJob({ shopNo: parsed.value.shopNo, datasetId: parsed.value.datasetId, from: parsed.value.from, to: parsed.value.to, pageSize: parsed.value.pageSize });
+    const id = deps.runner.createJobId();
+    // Атомарная проверка «одно активное задание» выполняется в SQLite-транзакции, а не в обработчике.
+    const admission = deps.store.createJobExclusive({ id, shopNo: parsed.value.shopNo, datasetId: parsed.value.datasetId, requestedFrom: parsed.value.from, requestedTo: parsed.value.to, pageSize: parsed.value.pageSize });
+    if (!admission.created) return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
+    deps.store.appendEvent(id, "INFO", `TASK CREATED shopno=${parsed.value.shopNo} dataset=${parsed.value.datasetId}`);
+    deps.store.appendEvent(id, "INFO", `PERIOD ${parsed.value.from ?? "auto"}..${parsed.value.to ?? "auto"} pageSize=${parsed.value.pageSize}`);
     void deps.runner.run(id);
     return context.json(ok(deps.store.getJob(id), SOURCE), 201);
   });
@@ -100,14 +103,10 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     // Storage-проверка доступна только после завершения SAVING и VERIFYING (терминальные статусы).
     const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
     if (!terminal.includes(job.status)) return context.json(notAvailable("STORAGE_NOT_READY", SOURCE));
-    const checks = deps.store.listQuality(job.id);
-    const verify = deps.store.verifyStorage(job.id, job.shopNo, {
-      rowsReceived: job.rowsReceived, foreignRecords: 0, invalidOrRejectedRows: 0,
-      normalized: job.observationsCount, uniqueObservations: job.observationsCount, droppedDuplicates: 0, written: job.observationsCount,
-      requestedFrom: job.requestedFrom, requestedTo: job.requestedTo,
-    });
-    const countsMatch = checks.find((check) => check.checkName === "counts_match")?.status === "PASS" && verify.countsMatch === true;
-    return context.json(ok({ ...verify, countsMatch }, SOURCE));
+    const saved = deps.store.listQuality(job.id).find((check) => check.checkName === "verification");
+    if (!saved || !saved.details) return context.json(notAvailable("VERIFICATION_NOT_SAVED", SOURCE));
+    // Возвращается сохранённый полный результат первоначальной проверки, а не новые ожидания из observationsCount.
+    return context.json(ok(JSON.parse(saved.details), SOURCE));
   });
 
   app.post("/api/multi-shop/jobs/:id/cancel", (context) => {
