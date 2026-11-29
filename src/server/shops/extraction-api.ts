@@ -12,8 +12,17 @@ export interface MultiShopApiDeps {
 }
 
 const SHOP_RE = /^\d{3,6}$/;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SOURCE = "multi_shop_jobs";
+
+/** Календарная проверка: формат и реальность даты (2026-02-30 недопустима). */
+export function isCalendarDate(value: string): boolean {
+  const match = DATE_RE.exec(value);
+  if (!match) return false;
+  const [, year, month, day] = match;
+  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  return date.getUTCFullYear() === Number(year) && date.getUTCMonth() === Number(month) - 1 && date.getUTCDate() === Number(day);
+}
 
 /** Валидация параметров задания: shopNo обязателен, диапазон дат проверяется на backend. */
 export function validateJobInput(body: Record<string, unknown>): { ok: true; value: { shopNo: string; datasetId: number; from: string | null; to: string | null; pageSize: number } } | { ok: false; code: string } {
@@ -23,8 +32,8 @@ export function validateJobInput(body: Record<string, unknown>): { ok: true; val
   if (!Number.isInteger(datasetId) || datasetId <= 0) return { ok: false, code: "INVALID_DATASET" };
   const from = body.from === undefined || body.from === null || body.from === "" ? null : String(body.from);
   const to = body.to === undefined || body.to === null || body.to === "" ? null : String(body.to);
-  if (from !== null && !DATE_RE.test(from)) return { ok: false, code: "INVALID_FROM" };
-  if (to !== null && !DATE_RE.test(to)) return { ok: false, code: "INVALID_TO" };
+  if (from !== null && !isCalendarDate(from)) return { ok: false, code: "INVALID_FROM" };
+  if (to !== null && !isCalendarDate(to)) return { ok: false, code: "INVALID_TO" };
   if (from && to && from > to) return { ok: false, code: "INVALID_RANGE" };
   const pageSize = body.pageSize === undefined ? 1000 : Number(body.pageSize);
   if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 5000) return { ok: false, code: "INVALID_PAGE_SIZE" };
@@ -54,7 +63,11 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     return context.json(ok(deps.store.getJob(id), SOURCE), 201);
   });
 
-  app.get("/api/multi-shop/jobs", (context) => context.json(ok({ jobs: deps.store.listJobs(Number(context.req.query("limit") ?? 50)) }, SOURCE)));
+  app.get("/api/multi-shop/jobs", (context) => {
+    const limitRaw = Number(context.req.query("limit") ?? 50);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
+    return context.json(ok({ jobs: deps.store.listJobs(limit), limit }, SOURCE));
+  });
 
   app.get("/api/multi-shop/jobs/:id", (context) => {
     const job = deps.store.getJob(context.req.param("id"));
@@ -84,8 +97,15 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
   app.get("/api/multi-shop/jobs/:id/storage", (context) => {
     const job = deps.store.getJob(context.req.param("id"));
     if (!job) return context.json(notAvailable("UNKNOWN_JOB", SOURCE), 404);
-    if (job.status === "QUEUED" || job.status === "RUNNING" || job.status === "NORMALIZING") return context.json(notAvailable("STORAGE_NOT_READY", SOURCE));
-    return context.json(ok(deps.store.verifyStorage(job.id, job.shopNo, job.observationsCount), SOURCE));
+    // Storage-проверка доступна только после завершения SAVING и VERIFYING (терминальные статусы).
+    const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
+    if (!terminal.includes(job.status)) return context.json(notAvailable("STORAGE_NOT_READY", SOURCE));
+    const checks = deps.store.listQuality(job.id);
+    const verify = deps.store.verifyStorage(job.id, job.shopNo, {
+      normalized: job.observationsCount, uniqueObservations: job.observationsCount, droppedDuplicates: 0, written: job.observationsCount,
+    });
+    const countsMatch = checks.find((check) => check.checkName === "counts_match")?.status === "PASS" && verify.countsMatch === true;
+    return context.json(ok({ ...verify, countsMatch }, SOURCE));
   });
 
   app.post("/api/multi-shop/jobs/:id/cancel", (context) => {

@@ -109,20 +109,24 @@ export class JobsStore {
       .map((row) => ({ checkName: String(row.check_name), status: String(row.status), expected: row.expected_value, actual: row.actual_value, details: row.details }));
   }
 
-  /** Независимое чтение записанных данных — основа проверки сохранения. */
-  verifyStorage(runId: string, shopNo: string, expected: number): Record<string, unknown> {
+  /** Независимое чтение записанных данных: PASS только при согласованности всех обязательных показателей. */
+  verifyStorage(runId: string, shopNo: string, expected: { normalized: number; uniqueObservations: number; droppedDuplicates: number; written: number }): Record<string, unknown> {
     const stored = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no = ?`).get(runId, shopNo) as { count: number }).count);
+    const readBack = Number((this.db.query(`SELECT COUNT(1) AS count FROM shop_observations WHERE shop_no = ? AND run_id = ?`).get(shopNo, runId) as { count: number }).count);
     const foreign = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no <> ?`).get(runId, shopNo) as { count: number }).count);
     const duplicates = Number((this.db.query(`SELECT COUNT(*) AS count FROM (SELECT observation_hash FROM shop_observations WHERE run_id = ? GROUP BY observation_hash HAVING COUNT(*) > 1)`).get(runId) as { count: number }).count);
     const bounds = this.db.query(`SELECT COUNT(DISTINCT ts_ms) AS marks, MIN(ts_ms) AS firstTs, MAX(ts_ms) AS lastTs FROM shop_observations WHERE run_id = ?`).get(runId) as { marks: number; firstTs: number | null; lastTs: number | null };
-    const table = "shop_observations";
+    const uniqueTimestamps = Number(bounds.marks ?? 0);
+    const boundsPresent = expected.normalized === 0 || (bounds.firstTs !== null && bounds.lastTs !== null);
+    const countsMatch = stored === expected.normalized && readBack === stored && expected.written === expected.normalized && foreign === 0 && duplicates === 0 && uniqueTimestamps === expected.normalized && expected.uniqueObservations === expected.normalized && boundsPresent;
     return {
-      runId, shopNo, table, expected, stored, foreignRecords: foreign, duplicates,
-      uniqueTimestamps: Number(bounds.marks ?? 0),
+      runId, shopNo, table: "shop_observations",
+      normalized: expected.normalized, uniqueObservations: expected.uniqueObservations, droppedDuplicates: expected.droppedDuplicates,
+      written: expected.written, stored, readBack, foreignRecords: foreign, duplicates, uniqueTimestamps,
       firstTs: bounds.firstTs === null ? null : new Date(Number(bounds.firstTs)).toISOString(),
       lastTs: bounds.lastTs === null ? null : new Date(Number(bounds.lastTs)).toISOString(),
-      countsMatch: stored === expected && foreign === 0 && duplicates === 0,
-      result: stored === expected && foreign === 0 && duplicates === 0 ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL",
+      boundsPresent, countsMatch,
+      result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL",
     };
   }
 

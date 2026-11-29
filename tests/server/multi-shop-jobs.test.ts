@@ -31,7 +31,7 @@ function mockAdapter(rows: number, options: { foreign?: number; complete?: boole
     async fetch(_input, opts) {
       const observations = Array.from({ length: rows }, (_, index) => ({ tsMs: 1795772773007 + index * 1000, tsIso: new Date(1795772773007 + index * 1000).toISOString(), rowsTotal: 1, metrics: { qty_collected: index % 7 === 0 ? null : index, restr_orders: index, was_collected: 1, darkkitchen_ordered: 0 } }));
       opts.onPage({ page: 1, rows });
-      return { pages: [{ page: 1, rows }], rowsReceived: rows, observations, foreignRecords: options.foreign ?? 0, retries: 0, paginationComplete: options.complete ?? true, countsConsistent: true, uniqueTimestamps: rows };
+      return { pages: [{ page: 1, rows }], rowsReceived: rows, observations, foreignRecords: options.foreign ?? 0, retries: 0, paginationComplete: options.complete ?? true, countsConsistent: true, uniqueTimestamps: rows, droppedDuplicates: 0, invalidTimestamps: 0, missingTimestamps: 0 };
     },
   };
 }
@@ -58,7 +58,7 @@ describe("MULTI-SHOP-3 задания, SQLite и изоляция", () => {
     const job = store.getJob(id)!;
     expect(job.status).toBe("SUCCESS");
     expect(job.observationsCount).toBe(25);
-    const verify = store.verifyStorage(id, "8145", 25);
+    const verify = store.verifyStorage(id, "8145", { normalized: 25, uniqueObservations: 25, droppedDuplicates: 0, written: 25 });
     expect(verify.result).toBe("SQLITE_VERIFY_PASS");
     expect(store.listQuality(id).length).toBeGreaterThanOrEqual(5);
     expect(store.listEvents(id)[0]!.message).toContain("TASK CREATED");
@@ -72,7 +72,7 @@ describe("MULTI-SHOP-3 задания, SQLite и изоляция", () => {
     await runner.run(id);
     const insertedAgain = store.saveObservations(id, "8889", [{ tsMs: 1795772773007, tsIso: "2026-11-27T00:00:00.000Z", rowsTotal: 1, metrics: { qty_collected: null, restr_orders: 0, was_collected: 1, darkkitchen_ordered: 0 } }]);
     expect(insertedAgain).toBe(0);
-    expect(store.verifyStorage(id, "8889", 10).duplicates).toBe(0);
+    expect(store.verifyStorage(id, "8889", { normalized: 10, uniqueObservations: 10, droppedDuplicates: 0, written: 10 }).duplicates).toBe(0);
     store.close();
   });
 

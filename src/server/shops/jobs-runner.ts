@@ -25,12 +25,15 @@ export interface FetchResult {
   paginationComplete: boolean;
   countsConsistent: boolean;
   uniqueTimestamps: number;
+  droppedDuplicates: number;
+  invalidTimestamps: number;
+  missingTimestamps: number;
 }
 
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
 export interface SourceAdapter {
   preflight(input: PreflightInput): Promise<PreflightReport>;
-  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void }): Promise<FetchResult>;
+  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean }): Promise<FetchResult>;
 }
 
 export interface RunOptions { pageSize: number; maxPages: number }
@@ -42,11 +45,26 @@ export interface Runner {
   pending(): number;
 }
 
-/** Последовательный исполнитель: concurrency = 1 (очередь промисов), длительная работа не блокирует HTTP. */
+const ACTIVE_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
+
+export class CancelledError extends Error {
+  constructor() { super("JOB_CANCELLED"); this.name = "CancelledError"; }
+}
+
+/** Последовательный исполнитель: concurrency = 1; отмена проверяется на каждой стадии и на каждой странице. */
 export function createRunner(store: JobsStore, adapter: SourceAdapter, options: RunOptions): Runner {
   let chain: Promise<void> = Promise.resolve();
   let queued = 0;
   const cancelled = new Set<string>();
+
+  function isCancelled(jobId: string): boolean { return cancelled.has(jobId); }
+  function assertActive(jobId: string, stage: string): void {
+    const job = store.getJob(jobId);
+    if (isCancelled(jobId) || !job || !ACTIVE_STATUSES.includes(job.status)) {
+      store.appendEvent(jobId, "WARN", `TASK CANCELLED: остановка на стадии ${stage}, дальнейшая обработка и запись не выполняются`);
+      throw new CancelledError();
+    }
+  }
 
   return {
     createJob(input) {
@@ -60,17 +78,19 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
     run(jobId) {
       queued++;
       chain = chain.then(async () => {
-        try { await execute(jobId); } finally { queued--; }
-      }).catch(() => { queued--; });
+        try { await execute(jobId); }
+        catch { /* терминальный статус уже записан */ }
+        finally { queued--; }
+      });
       return chain;
     },
 
     cancel(jobId) {
       const job = store.getJob(jobId);
-      if (!job || ["SUCCESS", "PARTIAL", "FAILED", "NO_DATA", "CANCELLED", "INTERRUPTED"].includes(job.status)) return false;
+      if (!job || !ACTIVE_STATUSES.includes(job.status)) return false;
       cancelled.add(jobId);
       store.updateJob(jobId, { status: "CANCELLED", finishedAt: new Date().toISOString() });
-      store.appendEvent(jobId, "WARN", "TASK CANCELLED by user");
+      store.appendEvent(jobId, "WARN", `TASK CANCELLED by user (стадия ${job.status})`);
       return true;
     },
 
@@ -80,11 +100,13 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
   async function execute(jobId: string): Promise<void> {
     const job = store.getJob(jobId);
     if (!job) return;
+    if (isCancelled(jobId) || job.status === "CANCELLED") { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); return; }
     const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
-    store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
-    store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
     try {
+      store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
+      store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
       const report = await adapter.preflight(input);
+      assertActive(jobId, "PREFLIGHT");
       store.appendEvent(jobId, report.sourceAvailable ? "SUCCESS" : "WARN", `PREFLIGHT: ${report.sourceAvailable ? "OK" : "SOURCE UNAVAILABLE"} totalRows=${report.totalRawRows} marks=${report.uniqueTimestamps}`);
       if (!report.sourceAvailable) { store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: "SOURCE_NOT_AVAILABLE" }); store.appendEvent(jobId, "ERROR", "SOURCE_NOT_AVAILABLE"); return; }
 
@@ -92,39 +114,50 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       const fetched = await adapter.fetch(input, {
         pageSize: job.pageSize,
         maxPages: options.maxPages,
-        onPage: (page) => store.appendEvent(jobId, "INFO", `PAGE ${page.page}: ${page.rows} ROWS`),
+        isCancelled: () => isCancelled(jobId),
+        onPage: (page) => { if (isCancelled(jobId)) throw new CancelledError(); store.appendEvent(jobId, "INFO", `PAGE ${page.page}: ${page.rows} ROWS`); },
       });
-      store.appendEvent(jobId, "INFO", `RAW ROWS: ${fetched.rowsReceived}`);
+      assertActive(jobId, "FETCH");
+      store.appendEvent(jobId, "INFO", `RAW ROWS: ${fetched.rowsReceived}; повторов: ${fetched.retries}`);
       store.updateJob(jobId, { rowsReceived: fetched.rowsReceived, pagesCount: fetched.pages.length });
 
-      if (cancelled.has(jobId)) { store.appendEvent(jobId, "WARN", "TASK CANCELLED mid-run"); return; }
-
       store.updateJob(jobId, { status: "NORMALIZING" });
-      store.appendEvent(jobId, fetched.foreignRecords === 0 ? "SUCCESS" : "ERROR", `ISOLATION CHECK: ${fetched.foreignRecords === 0 ? "PASS" : `FAIL (${fetched.foreignRecords} чужих записей)`}`);
+      store.appendEvent(jobId, fetched.foreignRecords === 0 ? "SUCCESS" : "ERROR", `ISOLATION CHECK: ${fetched.foreignRecords === 0 ? "PASS" : `FAIL (${fetched.foreignRecords})`}`);
       if (fetched.foreignRecords > 0) { store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: "MIXED_DATA" }); return; }
-      store.appendEvent(jobId, "INFO", `NORMALIZED: ${fetched.observations.length}`);
+      store.appendEvent(jobId, "INFO", `NORMALIZED: ${fetched.observations.length}; дублей отброшено: ${fetched.droppedDuplicates}; меток invalid/missing: ${fetched.invalidTimestamps}/${fetched.missingTimestamps}`);
+      assertActive(jobId, "NORMALIZING");
 
       store.updateJob(jobId, { status: "SAVING" });
       store.appendEvent(jobId, "INFO", "SQLITE SAVE: STARTED");
       const inserted = store.saveObservations(jobId, job.shopNo, fetched.observations);
       store.appendEvent(jobId, "SUCCESS", `SQLITE INSERTED: ${inserted}`);
-      store.updateJob(jobId, { observationsCount: inserted });
+      store.updateJob(jobId, { observationsCount: fetched.observations.length });
+      assertActive(jobId, "SAVING");
 
       store.updateJob(jobId, { status: "VERIFYING" });
-      const verify = store.verifyStorage(jobId, job.shopNo, inserted);
+      const verify = store.verifyStorage(jobId, job.shopNo, {
+        normalized: fetched.observations.length,
+        uniqueObservations: new Set(fetched.observations.map((observation) => `${observation.tsMs}|${observation.rowsTotal}`)).size,
+        droppedDuplicates: fetched.droppedDuplicates,
+        written: inserted,
+      });
       store.appendEvent(jobId, verify.result === "SQLITE_VERIFY_PASS" ? "SUCCESS" : "ERROR", `SQLITE VERIFY: ${verify.result} stored=${verify.stored} foreign=${verify.foreignRecords} duplicates=${verify.duplicates}`);
       store.saveQuality(jobId, [
-        { name: "counts_match", status: verify.countsMatch ? "PASS" : "FAIL", expected: inserted, actual: verify.stored },
+        { name: "counts_match", status: verify.countsMatch ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.stored },
         { name: "shop_isolation", status: verify.foreignRecords === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.foreignRecords },
         { name: "no_duplicates", status: verify.duplicates === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.duplicates },
+        { name: "timestamps_valid", status: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0 ? "PASS" : "FAIL", expected: 0, actual: fetched.invalidTimestamps + fetched.missingTimestamps },
         { name: "counts_consistent", status: fetched.countsConsistent ? "PASS" : "WARN", expected: fetched.uniqueTimestamps, actual: fetched.observations.length },
         { name: "pagination_complete", status: fetched.paginationComplete ? "PASS" : "PARTIAL", expected: true, actual: fetched.paginationComplete },
+        { name: "retries", status: "INFO", expected: 0, actual: fetched.retries },
       ]);
 
-      const status = inserted === 0 ? "NO_DATA" : verify.countsMatch && fetched.countsConsistent && fetched.paginationComplete ? "SUCCESS" : "PARTIAL";
+      const timestampsOk = fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0;
+      const status = fetched.observations.length === 0 ? "NO_DATA" : verify.countsMatch && fetched.countsConsistent && fetched.paginationComplete && timestampsOk ? "SUCCESS" : "PARTIAL";
       store.updateJob(jobId, { status, finishedAt: new Date().toISOString() });
       store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}`);
     } catch (error) {
+      if (error instanceof CancelledError) return; // CANCELLED уже зафиксирован отменой
       const message = String((error as Error).message ?? error).slice(0, 300);
       store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: message });
       store.appendEvent(jobId, "ERROR", `TASK FAILED: ${message}`);

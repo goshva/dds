@@ -64,13 +64,10 @@ export function migrate(db: Database): void {
   if (columns.includes("version")) {
     const known = db.query("SELECT version FROM schema_migrations WHERE version = ?").get(SCHEMA_VERSION);
     if (!known) {
-      try {
-        const fields = ["version", "name", "checksum", "applied_at"].filter((field) => columns.includes(field));
-        const values = fields.map((field) => (field === "version" ? SCHEMA_VERSION : field === "name" ? "multi-shop-3 backend jobs" : field === "checksum" ? createHash("sha256").update(SCHEMA_VERSION).digest("hex") : new Date().toISOString()));
-        db.query(`INSERT INTO schema_migrations (${fields.join(", ")}) VALUES (${fields.map(() => "?").join(", ")})`).run(...values);
-      } catch {
-        // Регистрация версии не должна блокировать работу: таблицы уже созданы идемпотентно.
-      }
+      // Ошибка регистрации версии не подавляется: расхождение схемы должно быть заметным.
+      const fields = ["version", "name", "checksum", "applied_at"].filter((field) => columns.includes(field));
+      const values = fields.map((field) => (field === "version" ? SCHEMA_VERSION : field === "name" ? "multi-shop-3 backend jobs" : field === "checksum" ? createHash("sha256").update(SCHEMA_VERSION).digest("hex") : new Date().toISOString()));
+      db.query(`INSERT INTO schema_migrations (${fields.join(", ")}) VALUES (${fields.map(() => "?").join(", ")})`).run(...values);
     }
   }
 }

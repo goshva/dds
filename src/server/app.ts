@@ -65,13 +65,10 @@ export function createApp() {
   });
   app.route("/", apiRoutes);
   // MULTI-SHOP-3: задания выгрузки магазинов. Целевая БД — forecasting.sqlite (миграции аддитивные).
-  // MULTI_SHOP_DISABLED=1 отключает монтирование (например, в тестах, чтобы не открывать рабочую БД).
+  // Неудачная инициализация обязательного хранилища не подавляется: модуль не должен работать «молча».
+  // MULTI_SHOP_DISABLED=1 отключает монтирование (тесты, не желающие открывать рабочую БД).
   if (process.env.MULTI_SHOP_DISABLED !== "1") {
-    try {
-      app.route("/", createMultiShopApi({ dbPath: MULTI_SHOP_DB_DEFAULT }).routes);
-    } catch (error) {
-      console.warn(`[multi-shop] модуль заданий недоступен: ${String((error as Error).message).slice(0, 160)}`);
-    }
+    app.route("/", createMultiShopApi({ dbPath: MULTI_SHOP_DB_DEFAULT }).routes);
   }
   app.notFound((context) => {
     const eventId = crypto.randomUUID();
