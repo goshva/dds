@@ -14,7 +14,6 @@ export interface PreflightReport {
   warnings: string[];
 }
 export interface PageResult { page: number; rows: number; }
-
 export interface FetchResult {
   pages: PageResult[];
   rowsReceived: number;
@@ -32,17 +31,13 @@ export interface FetchResult {
   metadataRetries?: number;
   fetchRetries?: number;
 }
-
 export type { RetryEvent } from "./retry-context";
-
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
 export interface SourceAdapter {
   preflight(input: PreflightInput, options?: { runId?: string; onRetry?: (event: RetryEvent) => void; retryContext?: RetryContext }): Promise<PreflightReport>;
   fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean; runId?: string; onRetry?: (event: RetryEvent) => void; retryContext?: RetryContext }): Promise<FetchResult>;
 }
-
 export interface RunOptions { pageSize: number; maxPages: number }
-
 export interface Runner {
   createJob(input: PreflightInput & { pageSize: number }): string;
   createJobId(): string;
@@ -50,19 +45,15 @@ export interface Runner {
   cancel(jobId: string): boolean;
   pending(): number;
 }
-
 const ACTIVE_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
-
 export class CancelledError extends Error {
   constructor() { super("JOB_CANCELLED"); this.name = "CancelledError"; }
 }
-
 /** Последовательный исполнитель: concurrency = 1; отмена проверяется на каждой стадии и на каждой странице. */
 export function createRunner(store: JobsStore, adapter: SourceAdapter, options: RunOptions): Runner {
   let chain: Promise<void> = Promise.resolve();
   let queued = 0;
   const cancelled = new Set<string>();
-
   function isCancelled(jobId: string): boolean { return cancelled.has(jobId); }
   function assertActive(jobId: string, stage: string): void {
     const job = store.getJob(jobId);
@@ -71,10 +62,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       throw new CancelledError();
     }
   }
-
   return {
     createJobId() { return `ms3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`; },
-
     createJob(input) {
       const id = `ms3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       store.createJob({ id, shopNo: input.shopNo, datasetId: input.datasetId, requestedFrom: input.from, requestedTo: input.to, pageSize: input.pageSize });
@@ -82,7 +71,6 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       store.appendEvent(id, "INFO", `PERIOD ${input.from ?? "auto"}..${input.to ?? "auto"} pageSize=${input.pageSize}`);
       return id;
     },
-
     run(jobId) {
       queued++;
       chain = chain.then(async () => {
@@ -116,9 +104,12 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       if (finalized) return;
       try {
         store.finalizeJob({ runId: jobId, status, errorMessage: errorMessage ?? null, counters: context.counters });
-        store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
         finalized = true;
-      } catch (error) {
+        try {
+          store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
+        } catch (eventError) {
+          store.appendEvent(jobId, "WARN", `RETRY SUMMARY EVENT FAILED: ${String((eventError as Error).message).slice(0, 120)}`);
+        }      } catch (error) {
         store.appendEvent(jobId, "ERROR", `FINALIZE FAILED (${status}): ${String((error as Error).message).slice(0, 120)}`);
         throw error;
       }
