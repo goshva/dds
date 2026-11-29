@@ -32,7 +32,7 @@ export interface VerifyResult {
   rowsReceived: number; foreignRecords: number; invalidOrRejectedRows: number; normalized: number;
   uniqueObservations: number; droppedDuplicates: number; written: number; stored: number; readBack: number;
   sqliteForeign: number; sqliteDuplicates: number; sqliteUniqueHashes: number;
-  missingHashes: number; extraHashes: number; expectedHashesCount: number;
+  missingHashes: number; extraHashes: number; expectedHashesCount: number; recomputedMismatches: number;
   firstTs: string | null; lastTs: string | null; boundsWithinRange: boolean; hashSetMatches: boolean;
   balanceOk: boolean; countsMatch: boolean;
   result: "SQLITE_VERIFY_PASS" | "SQLITE_VERIFY_FAIL" | "VERIFICATION_INCOMPLETE";
@@ -139,7 +139,7 @@ export class JobsStore {
       rowsReceived: expected?.rowsReceived ?? 0, foreignRecords: expected?.foreignRecords ?? 0, invalidOrRejectedRows: expected?.invalidOrRejectedRows ?? 0,
       normalized: expected?.normalized ?? 0, uniqueObservations: expected?.uniqueObservations ?? 0, droppedDuplicates: expected?.droppedDuplicates ?? 0,
       written: expected?.written ?? 0, stored: 0, readBack: 0, sqliteForeign: 0, sqliteDuplicates: 0, sqliteUniqueHashes: 0,
-      missingHashes: 0, extraHashes: 0, expectedHashesCount: expected?.expectedHashes.length ?? 0,
+      missingHashes: 0, extraHashes: 0, expectedHashesCount: expected?.expectedHashes.length ?? 0, recomputedMismatches: 0,
       firstTs: null, lastTs: null, boundsWithinRange: false, hashSetMatches: false, balanceOk: false, countsMatch: false,
       result: "VERIFICATION_INCOMPLETE",
     };
@@ -152,12 +152,21 @@ export class JobsStore {
     const bounds = this.db.query(`SELECT MIN(ts_ms) AS firstTs, MAX(ts_ms) AS lastTs FROM shop_observations WHERE run_id = ?`).get(runId) as { firstTs: number | null; lastTs: number | null };
     const firstTs = bounds.firstTs === null ? null : new Date(Number(bounds.firstTs)).toISOString();
     const lastTs = bounds.lastTs === null ? null : new Date(Number(bounds.lastTs)).toISOString();
-    // Фактический набор хешей сравнивается с ожидаемым поштучно: совпадение COUNT не является доказательством.
     const actualHashes = (this.db.query(`SELECT observation_hash FROM shop_observations WHERE run_id = ? AND shop_no = ? ORDER BY observation_hash`).all(runId, shopNo) as Array<{ observation_hash: string }>).map((row) => row.observation_hash);
-    const actualSet = new Set(actualHashes);
+    // Независимый пересчёт хеша из фактически сохранённых полей: изменение метрики при неизменной колонке observation_hash обязательно обнаруживается.
+    const storedRows = this.db.query(`SELECT ts_ms, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered, observation_hash FROM shop_observations WHERE run_id = ? AND shop_no = ?`)
+      .all(runId, shopNo) as Array<{ ts_ms: number | null; rows_total: number | null; qty_collected: number | null; restr_orders: number | null; was_collected: number | null; darkkitchen_ordered: number | null; observation_hash: string }>;
+    const recomputedHashes = storedRows.map((row) => observationHash(runId, shopNo, {
+      tsMs: row.ts_ms === null ? null : Number(row.ts_ms),
+      rowsTotal: row.rows_total === null ? null : Number(row.rows_total),
+      metrics: { qty_collected: row.qty_collected === null ? null : Number(row.qty_collected), restr_orders: row.restr_orders === null ? null : Number(row.restr_orders), was_collected: row.was_collected === null ? null : Number(row.was_collected), darkkitchen_ordered: row.darkkitchen_ordered === null ? null : Number(row.darkkitchen_ordered) },
+    }));
+    const recomputedMismatches = storedRows.filter((row, index) => recomputedHashes[index] !== row.observation_hash).length;
+    // Сравнение выполняется по ПЕРЕСЧИТАННЫМ хешам, а не по колонке: иначе повреждение данных осталось бы незамеченным.
+    const actualSet = new Set(recomputedHashes);
     const expectedSet = new Set(expected.expectedHashes);
     const missingHashes = expected.expectedHashes.filter((hash) => !actualSet.has(hash)).length;
-    const extraHashes = actualHashes.filter((hash) => !expectedSet.has(hash)).length;
+    const extraHashes = recomputedHashes.filter((hash) => !expectedSet.has(hash)).length;
 
     const balanceOk = expected.rowsReceived === expected.foreignRecords + expected.invalidOrRejectedRows + expected.normalized + expected.droppedDuplicates;
     const lower = expected.requestedFrom === null ? null : dayStartMs(expected.requestedFrom);
@@ -165,11 +174,11 @@ export class JobsStore {
     const boundsWithinRange = expected.normalized === 0
       ? true
       : bounds.firstTs !== null && bounds.lastTs !== null && (lower === null || Number(bounds.firstTs) >= lower) && (upper === null || Number(bounds.lastTs) <= upper);
-    const hashSetMatches = missingHashes === 0 && extraHashes === 0 && actualHashes.length === expected.expectedHashes.length && sqliteDuplicates === 0;
+    const hashSetMatches = missingHashes === 0 && extraHashes === 0 && recomputedHashes.length === expected.expectedHashes.length && sqliteDuplicates === 0 && recomputedMismatches === 0;
     const countsMatch = balanceOk && stored === expected.normalized && readBack === stored && expected.written === expected.normalized
       && expected.uniqueObservations === expected.normalized && sqliteForeign === 0 && sqliteDuplicates === 0 && boundsWithinRange && hashSetMatches;
 
-    return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, missingHashes, extraHashes, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
+    return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, missingHashes, extraHashes, recomputedMismatches, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
   }
 
   readObservations(runId: string, limit = 100): Array<Record<string, unknown>> {

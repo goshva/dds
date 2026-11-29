@@ -2,24 +2,36 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JobsStore } from "../../src/server/shops/jobs-store";
+import { JobsStore, type NormalizedObservation } from "../../src/server/shops/jobs-store";
+import { observationHash } from "../../src/server/shops/jobs-schema";
 import { CancelledError, createRunner, type SourceAdapter } from "../../src/server/shops/jobs-runner";
-import { multiShopRoutes, validateJobInput, isCalendarDate } from "../../src/server/shops/extraction-api";
-import { SupersetHttpError, parseTimestamp, periodFilters } from "../../src/server/shops/superset-adapter";
+import { multiShopRoutes, isCalendarDate, validateJobInput } from "../../src/server/shops/extraction-api";
+import { SupersetHttpError, parseTimestamp, periodFilters, isRealIsoDateTime } from "../../src/server/shops/superset-adapter";
 
 const dirs: string[] = [];
-function tempDb(): string { const dir = mkdtempSync(join(tmpdir(), "ms31-")); dirs.push(dir); return join(dir, "t.sqlite"); }
-afterEach(() => { while (dirs.length) { try { rmSync(dirs.pop()!, { recursive: true, force: true }); } catch { /* БД удерживается — не критично */ } } });
+function tempDb(): string { const dir = mkdtempSync(join(tmpdir(), "ms3h-")); dirs.push(dir); return join(dir, "t.sqlite"); }
+afterEach(() => { while (dirs.length) { try { rmSync(dirs.pop()!, { recursive: true, force: true }); } catch { /* БД удерживается */ } } });
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+function fixtures(count: number): NormalizedObservation[] {
+  const base = 1795772773007;
+  return Array.from({ length: count }, (_, index) => ({ tsMs: base + index * 1000, tsIso: new Date(base + index * 1000).toISOString(), rowsTotal: 1, metrics: { qty_collected: index, restr_orders: index, was_collected: 1, darkkitchen_ordered: 0 } }));
+}
+const hashesOf = (runId: string, shopNo: string, list: NormalizedObservation[]): string[] => list.map((observation) => observationHash(runId, shopNo, observation));
+const expectation = (runId: string, shopNo: string, list: NormalizedObservation[], patch: Record<string, unknown> = {}) => ({
+  rowsReceived: list.length, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: list.length, uniqueObservations: list.length,
+  droppedDuplicates: 0, written: list.length, requestedFrom: null, requestedTo: null, expectedHashes: hashesOf(runId, shopNo, list), ...patch,
+});
+
 function baseAdapter(overrides: Partial<SourceAdapter> = {}, rows = 6): SourceAdapter {
+  const list = fixtures(rows);
   return {
     async preflight(input) {
       return { shopNo: input.shopNo, datasetId: input.datasetId, sourceAvailable: true, totalRawRows: rows, uniqueTimestamps: rows, firstTs: null, lastTs: null, fieldsAvailable: ["shopno", "date_order"], warnings: [] };
     },
-    async fetch(_input, options): Promise<Awaited<ReturnType<SourceAdapter["fetch"]>>> {
+    async fetch(_input, options) {
       options.onPage({ page: 1, rows });
-      return { pages: [{ page: 1, rows }], rowsReceived: rows, observations: Array.from({ length: rows }, (_, index) => ({ tsMs: 1795772773007 + index * 1000, tsIso: new Date(1795772773007 + index * 1000).toISOString(), rowsTotal: 1, metrics: { qty_collected: null, restr_orders: index, was_collected: 1, darkkitchen_ordered: 0 } })), foreignRecords: 0, retries: 0, paginationComplete: true, countsConsistent: true, uniqueTimestamps: rows, droppedDuplicates: 0, invalidTimestamps: 0, missingTimestamps: 0 };
+      return { pages: [{ page: 1, rows }], rowsReceived: rows, observations: list, foreignRecords: 0, retries: 0, paginationComplete: true, countsConsistent: true, uniqueTimestamps: rows, droppedDuplicates: 0, invalidTimestamps: 0, missingTimestamps: 0, invalidOrRejectedRows: 0 };
     },
     ...overrides,
   };
@@ -43,20 +55,21 @@ describe("MULTI-SHOP-3.1 HTTP-классы и временные метки", ()
     expect(parseTimestamp(-5).format).toBe("invalid");
   });
 
-  test("фильтры периода: обе даты, только начало, только конец, без ограничения", () => {
-    const both = periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: "2026-11-29" });
-    expect(both[1]!.val).toBe("2026-11-27 : 2026-11-29");
-    const fromOnly = periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: null });
-    expect(String(fromOnly[1]!.val)).toContain("2026-11-27 : 2999-12-31");
-    const toOnly = periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: "2026-11-29" });
-    expect(String(toOnly[1]!.val)).toContain("1970-01-01 : 2026-11-29");
-    expect(periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: null }).length).toBe(1);
+  test("календарная корректность ISO: невозможные даты и время отклоняются", () => {
+    expect(isRealIsoDateTime("2026-02-28")).toBe(true);
+    expect(isRealIsoDateTime("2026-02-31")).toBe(false);
+    expect(isRealIsoDateTime("2026-13-01")).toBe(false);
+    expect(isRealIsoDateTime("2026-11-27T25:00:00Z")).toBe(false);
+    expect(isRealIsoDateTime("2026-11-27T10:61:00Z")).toBe(false);
+    expect(parseTimestamp("2026-02-31").format).toBe("invalid");
+    expect(isCalendarDate("2026-02-30")).toBe(false);
   });
 
-  test("календарная корректность дат", () => {
-    expect(isCalendarDate("2026-02-30")).toBe(false);
-    expect(isCalendarDate("2026-02-28")).toBe(true);
-    expect(isCalendarDate("2026-13-01")).toBe(false);
+  test("фильтры периода: обе даты, только начало, только конец, без ограничения", () => {
+    expect(periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: "2026-11-29" })[1]!.val).toBe("2026-11-27 : 2026-11-29");
+    expect(String(periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: null })[1]!.val)).toContain("2026-11-27 : 2999-12-31");
+    expect(String(periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: "2026-11-29" })[1]!.val)).toContain("1970-01-01 : 2026-11-29");
+    expect(periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: null }).length).toBe(1);
     expect(validateJobInput({ shopNo: "8145", from: "2026-02-30" }).ok).toBe(false);
   });
 });
@@ -95,11 +108,12 @@ describe("MULTI-SHOP-3.1 отмена заданий", () => {
 
   test("отмена во время FETCH: без записи данных и без возврата в рабочий статус", async () => {
     const store = new JobsStore(tempDb());
+    const list = fixtures(3);
     const adapter = baseAdapter({
       async fetch(_input, options) {
         options.onPage({ page: 1, rows: 3 });
         await pause(80);
-        return { pages: [{ page: 1, rows: 3 }], rowsReceived: 3, observations: [{ tsMs: 1, tsIso: null, rowsTotal: 1, metrics: { qty_collected: 1, restr_orders: 1, was_collected: 1, darkkitchen_ordered: 1 } }], foreignRecords: 0, retries: 0, paginationComplete: true, countsConsistent: true, uniqueTimestamps: 1, droppedDuplicates: 0, invalidTimestamps: 0, missingTimestamps: 0 };
+        return { pages: [{ page: 1, rows: 3 }], rowsReceived: 3, observations: list, foreignRecords: 0, retries: 0, paginationComplete: true, countsConsistent: true, uniqueTimestamps: 3, droppedDuplicates: 0, invalidTimestamps: 0, missingTimestamps: 0, invalidOrRejectedRows: 0 };
       },
     });
     const runner = createRunner(store, adapter, { pageSize: 1000, maxPages: 5 });
@@ -108,27 +122,23 @@ describe("MULTI-SHOP-3.1 отмена заданий", () => {
     await pause(30);
     runner.cancel(id);
     await chain;
-    const job = store.getJob(id)!;
-    expect(job.status).toBe("CANCELLED");
-    expect(job.observationsCount).toBe(0);
+    expect(store.getJob(id)!.status).toBe("CANCELLED");
+    expect(store.getJob(id)!.observationsCount).toBe(0);
     store.close();
   });
 
-  test("CancelledError прекращает обработку", () => {
-    expect(new CancelledError().message).toBe("JOB_CANCELLED");
-  });
+  test("CancelledError прекращает обработку", () => { expect(new CancelledError().message).toBe("JOB_CANCELLED"); });
 });
 
-describe("MULTI-SHOP-3.1 SQLite verification и ошибки источника", () => {
-  test("неполное сохранение даёт SQLITE_VERIFY_FAIL", async () => {
+describe("MULTI-SHOP-3.1 verification, ошибки источника и API", () => {
+  test("согласованная запись → PASS, неполная → FAIL", async () => {
     const store = new JobsStore(tempDb());
+    const list = fixtures(5);
     const runner = createRunner(store, baseAdapter({}, 5), { pageSize: 1000, maxPages: 5 });
     const id = runner.createJob({ shopNo: "8145", datasetId: 3035, from: null, to: null, pageSize: 1000 });
     await runner.run(id);
-    const verify = store.verifyStorage(id, "8145", { rowsReceived: 5, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 5, uniqueObservations: 5, droppedDuplicates: 0, written: 5, requestedFrom: null, requestedTo: null });
-    expect(verify.result).toBe("SQLITE_VERIFY_PASS");
-    const mismatch = store.verifyStorage(id, "8145", { rowsReceived: 9, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 9, uniqueObservations: 9, droppedDuplicates: 0, written: 9, requestedFrom: null, requestedTo: null });
-    expect(mismatch.result).toBe("SQLITE_VERIFY_FAIL");
+    expect(store.verifyStorage(id, "8145", expectation(id, "8145", list)).result).toBe("SQLITE_VERIFY_PASS");
+    expect(store.verifyStorage(id, "8145", expectation(id, "8145", list, { normalized: 9, written: 9, rowsReceived: 9, uniqueObservations: 9 })).result).toBe("SQLITE_VERIFY_FAIL");
     store.close();
   });
 
@@ -138,10 +148,8 @@ describe("MULTI-SHOP-3.1 SQLite verification и ошибки источника"
     const runner = createRunner(store, adapter, { pageSize: 1000, maxPages: 5 });
     const id = runner.createJob({ shopNo: "8145", datasetId: 3035, from: null, to: null, pageSize: 1000 });
     await runner.run(id);
-    const job = store.getJob(id)!;
-    expect(job.status).toBe("FAILED");
-    expect(job.status).not.toBe("NO_DATA");
-    expect(job.errorMessage).toContain("SUPERSET_HTTP_500");
+    expect(store.getJob(id)!.status).toBe("FAILED");
+    expect(store.getJob(id)!.errorMessage).toContain("SUPERSET_HTTP_500");
     store.close();
   });
 
@@ -152,11 +160,9 @@ describe("MULTI-SHOP-3.1 SQLite verification и ошибки источника"
     const app = multiShopRoutes({ store, runner, adapter });
     const created = await app.request("/api/multi-shop/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shopNo: "8145" }) });
     const id = ((await created.json()) as { data: { id: string } }).data.id;
-    const early = await app.request(`/api/multi-shop/jobs/${id}/storage`);
-    expect(((await early.json()) as { status: string }).status).toBe("not_available");
-    await pause(200);
-    const later = await app.request(`/api/multi-shop/jobs/${id}/storage`);
-    expect(((await later.json()) as { status: string }).status).toBe("ok");
+    expect(((await (await app.request(`/api/multi-shop/jobs/${id}/storage`)).json()) as { status: string }).status).toBe("not_available");
+    await pause(250);
+    expect(((await (await app.request(`/api/multi-shop/jobs/${id}/storage`)).json()) as { status: string }).status).toBe("ok");
     store.close();
   });
 
