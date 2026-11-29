@@ -1,6 +1,6 @@
 # MULTI-SHOP-3 / Этапы 1–2 — backend jobs и SQLite (отчёт)
 
-**Дата:** 2026-11-29 · **HEAD:** `aee7de2` · **Branch:** `feature/multi-shop-2-extraction` · **Frontend не начат**
+**Дата:** 2026-11-29 · **HEAD (исторический этап 1–2.1):** `f493727`; актуальный HEAD после этапа 2.2 — `a43703e1a3d321bf9728c40ef818c186a3ae76f3` · **Branch:** `feature/multi-shop-2-extraction` · **Frontend не начат**
 **Решения владельца соблюдены:** целевая БД — `data/forecast/forecasting.sqlite`; идемпотентные миграции с записью версии в `schema_migrations`; polling (SSE не реализован); последовательный исполнитель, concurrency = 1.
 
 ---

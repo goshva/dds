@@ -1,4 +1,5 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
+import { normalizeObservation, observationHash } from "./jobs-schema";
 
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
 
@@ -135,17 +136,27 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       assertActive(jobId, "SAVING");
 
       store.updateJob(jobId, { status: "VERIFYING" });
+      // Уникальность считается тем же алгоритмом, что и в SQLite (observationHash), а не по паре tsMs+rowsTotal.
+      const uniqueHashes = new Set(fetched.observations.map((observation) => observationHash(jobId, job.shopNo, observation)));
       const verify = store.verifyStorage(jobId, job.shopNo, {
+        rowsReceived: fetched.rowsReceived,
+        foreignRecords: fetched.foreignRecords,
+        invalidOrRejectedRows: fetched.invalidTimestamps + fetched.missingTimestamps,
         normalized: fetched.observations.length,
-        uniqueObservations: new Set(fetched.observations.map((observation) => `${observation.tsMs}|${observation.rowsTotal}`)).size,
+        uniqueObservations: uniqueHashes.size,
         droppedDuplicates: fetched.droppedDuplicates,
         written: inserted,
+        requestedFrom: job.requestedFrom,
+        requestedTo: job.requestedTo,
       });
-      store.appendEvent(jobId, verify.result === "SQLITE_VERIFY_PASS" ? "SUCCESS" : "ERROR", `SQLITE VERIFY: ${verify.result} stored=${verify.stored} foreign=${verify.foreignRecords} duplicates=${verify.duplicates}`);
+      store.appendEvent(jobId, verify.result === "SQLITE_VERIFY_PASS" ? "SUCCESS" : verify.result === "VERIFICATION_INCOMPLETE" ? "WARN" : "ERROR", `SQLITE VERIFY: ${verify.result} stored=${verify.stored} readBack=${verify.readBack} foreign=${verify.sqliteForeign} duplicates=${verify.sqliteDuplicates} balance=${verify.balanceOk} bounds=${verify.boundsWithinRange}`);
       store.saveQuality(jobId, [
         { name: "counts_match", status: verify.countsMatch ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.stored },
-        { name: "shop_isolation", status: verify.foreignRecords === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.foreignRecords },
-        { name: "no_duplicates", status: verify.duplicates === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.duplicates },
+        { name: "row_balance", status: verify.balanceOk ? "PASS" : "FAIL", expected: fetched.rowsReceived, actual: fetched.foreignRecords + fetched.invalidTimestamps + fetched.missingTimestamps + fetched.observations.length + fetched.droppedDuplicates },
+        { name: "shop_isolation", status: verify.sqliteForeign === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.sqliteForeign },
+        { name: "no_duplicates", status: verify.sqliteDuplicates === 0 ? "PASS" : "FAIL", expected: 0, actual: verify.sqliteDuplicates },
+        { name: "hash_set", status: verify.hashSetMatches ? "PASS" : "FAIL", expected: fetched.observations.length, actual: verify.sqliteUniqueHashes },
+        { name: "time_bounds", status: verify.boundsWithinRange ? "PASS" : "FAIL", expected: `${job.requestedFrom ?? "—"}..${job.requestedTo ?? "—"}`, actual: `${verify.firstTs ?? "—"}..${verify.lastTs ?? "—"}` },
         { name: "timestamps_valid", status: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0 ? "PASS" : "FAIL", expected: 0, actual: fetched.invalidTimestamps + fetched.missingTimestamps },
         { name: "counts_consistent", status: fetched.countsConsistent ? "PASS" : "WARN", expected: fetched.uniqueTimestamps, actual: fetched.observations.length },
         { name: "pagination_complete", status: fetched.paginationComplete ? "PASS" : "PARTIAL", expected: true, actual: fetched.paginationComplete },
@@ -153,9 +164,9 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       ]);
 
       const timestampsOk = fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0;
-      const status = fetched.observations.length === 0 ? "NO_DATA" : verify.countsMatch && fetched.countsConsistent && fetched.paginationComplete && timestampsOk ? "SUCCESS" : "PARTIAL";
+      const status = fetched.observations.length === 0 ? "NO_DATA" : verify.result === "SQLITE_VERIFY_PASS" && fetched.countsConsistent && fetched.paginationComplete && timestampsOk ? "SUCCESS" : "PARTIAL";
       store.updateJob(jobId, { status, finishedAt: new Date().toISOString() });
-      store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}`);
+      store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}${status === "PARTIAL" ? ` (verify=${verify.result})` : ""}`);
     } catch (error) {
       if (error instanceof CancelledError) return; // CANCELLED уже зафиксирован отменой
       const message = String((error as Error).message ?? error).slice(0, 300);

@@ -1,7 +1,31 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
-export const SCHEMA_VERSION = "multi-shop-3/v1";
+export const SCHEMA_VERSION = "multi-shop-3/v2";
+export const OBSERVATION_METRICS = ["qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"] as const;
+
+export interface ObservationInput {
+  tsMs: number | null;
+  rowsTotal: number | null;
+  metrics: Record<string, number | null>;
+}
+
+const NULL_MARK = "\\N";
+
+/** Единая нормализация наблюдения: фиксированный порядок полей, явное представление NULL (NULL ≠ 0). */
+export function normalizeObservation(shopNo: string, observation: ObservationInput): string {
+  const parts: string[] = [shopNo, observation.tsMs === null ? NULL_MARK : String(observation.tsMs), observation.rowsTotal === null ? NULL_MARK : String(observation.rowsTotal)];
+  for (const metric of OBSERVATION_METRICS) {
+    const value = observation.metrics[metric];
+    parts.push(value === null || value === undefined ? NULL_MARK : String(value));
+  }
+  return parts.join("|");
+}
+
+/** Единственный алгоритм идентичности наблюдения — используется и Runner, и SQLite-хранилищем. */
+export function observationHash(runId: string, shopNo: string, observation: ObservationInput): string {
+  return createHash("sha256").update(`${runId}|${normalizeObservation(shopNo, observation)}`).digest("hex");
+}
 
 /** Идемпотентные миграции: таблицы создаются через IF NOT EXISTS, версия регистрируется в schema_migrations. */
 export function migrate(db: Database): void {
@@ -35,25 +59,8 @@ export function migrate(db: Database): void {
     observation_hash TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS extraction_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL,
-    at TEXT NOT NULL,
-    level TEXT NOT NULL,
-    message TEXT NOT NULL
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS extraction_quality (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL,
-    check_name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    expected_value TEXT,
-    actual_value TEXT,
-    details TEXT,
-    created_at TEXT NOT NULL
-  )`);
-  // Ключ дублей строится по хешу нормализованного наблюдения, а не по (run_id, shop_no, timestamp):
-  // гранулярность метки времени в источнике заранее не предполагается.
+  db.exec(`CREATE TABLE IF NOT EXISTS extraction_events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, at TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS extraction_quality (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, check_name TEXT NOT NULL, status TEXT NOT NULL, expected_value TEXT, actual_value TEXT, details TEXT, created_at TEXT NOT NULL)`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_observations_hash ON shop_observations(run_id, observation_hash)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_observations_shop ON shop_observations(shop_no)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_observations_run ON shop_observations(run_id)`);
@@ -64,16 +71,11 @@ export function migrate(db: Database): void {
   if (columns.includes("version")) {
     const known = db.query("SELECT version FROM schema_migrations WHERE version = ?").get(SCHEMA_VERSION);
     if (!known) {
-      // Ошибка регистрации версии не подавляется: расхождение схемы должно быть заметным.
       const fields = ["version", "name", "checksum", "applied_at"].filter((field) => columns.includes(field));
       const values = fields.map((field) => (field === "version" ? SCHEMA_VERSION : field === "name" ? "multi-shop-3 backend jobs" : field === "checksum" ? createHash("sha256").update(SCHEMA_VERSION).digest("hex") : new Date().toISOString()));
       db.query(`INSERT INTO schema_migrations (${fields.join(", ")}) VALUES (${fields.map(() => "?").join(", ")})`).run(...values);
     }
   }
-}
-
-export function observationHash(parts: Array<string | number | null>): string {
-  return createHash("sha256").update(parts.map((part) => (part === null ? "\\N" : String(part))).join("|")).digest("hex");
 }
 
 export const JOB_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING", "SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"] as const;

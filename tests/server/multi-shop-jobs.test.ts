@@ -58,7 +58,7 @@ describe("MULTI-SHOP-3 задания, SQLite и изоляция", () => {
     const job = store.getJob(id)!;
     expect(job.status).toBe("SUCCESS");
     expect(job.observationsCount).toBe(25);
-    const verify = store.verifyStorage(id, "8145", { normalized: 25, uniqueObservations: 25, droppedDuplicates: 0, written: 25 });
+    const verify = store.verifyStorage(id, "8145", { rowsReceived: 25, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 25, uniqueObservations: 25, droppedDuplicates: 0, written: 25, requestedFrom: null, requestedTo: null });
     expect(verify.result).toBe("SQLITE_VERIFY_PASS");
     expect(store.listQuality(id).length).toBeGreaterThanOrEqual(5);
     expect(store.listEvents(id)[0]!.message).toContain("TASK CREATED");
@@ -72,7 +72,7 @@ describe("MULTI-SHOP-3 задания, SQLite и изоляция", () => {
     await runner.run(id);
     const insertedAgain = store.saveObservations(id, "8889", [{ tsMs: 1795772773007, tsIso: "2026-11-27T00:00:00.000Z", rowsTotal: 1, metrics: { qty_collected: null, restr_orders: 0, was_collected: 1, darkkitchen_ordered: 0 } }]);
     expect(insertedAgain).toBe(0);
-    expect(store.verifyStorage(id, "8889", { normalized: 10, uniqueObservations: 10, droppedDuplicates: 0, written: 10 }).duplicates).toBe(0);
+    expect(store.verifyStorage(id, "8889", { rowsReceived: 10, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 10, uniqueObservations: 10, droppedDuplicates: 0, written: 10, requestedFrom: null, requestedTo: null }).sqliteDuplicates).toBe(0);
     store.close();
   });
 

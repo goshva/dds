@@ -102,7 +102,9 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     if (!terminal.includes(job.status)) return context.json(notAvailable("STORAGE_NOT_READY", SOURCE));
     const checks = deps.store.listQuality(job.id);
     const verify = deps.store.verifyStorage(job.id, job.shopNo, {
+      rowsReceived: job.rowsReceived, foreignRecords: 0, invalidOrRejectedRows: 0,
       normalized: job.observationsCount, uniqueObservations: job.observationsCount, droppedDuplicates: 0, written: job.observationsCount,
+      requestedFrom: job.requestedFrom, requestedTo: job.requestedTo,
     });
     const countsMatch = checks.find((check) => check.checkName === "counts_match")?.status === "PASS" && verify.countsMatch === true;
     return context.json(ok({ ...verify, countsMatch }, SOURCE));

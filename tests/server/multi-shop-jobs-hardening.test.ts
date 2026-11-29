@@ -125,9 +125,9 @@ describe("MULTI-SHOP-3.1 SQLite verification и ошибки источника"
     const runner = createRunner(store, baseAdapter({}, 5), { pageSize: 1000, maxPages: 5 });
     const id = runner.createJob({ shopNo: "8145", datasetId: 3035, from: null, to: null, pageSize: 1000 });
     await runner.run(id);
-    const verify = store.verifyStorage(id, "8145", { normalized: 5, uniqueObservations: 5, droppedDuplicates: 0, written: 5 });
+    const verify = store.verifyStorage(id, "8145", { rowsReceived: 5, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 5, uniqueObservations: 5, droppedDuplicates: 0, written: 5, requestedFrom: null, requestedTo: null });
     expect(verify.result).toBe("SQLITE_VERIFY_PASS");
-    const mismatch = store.verifyStorage(id, "8145", { normalized: 9, uniqueObservations: 9, droppedDuplicates: 0, written: 9 });
+    const mismatch = store.verifyStorage(id, "8145", { rowsReceived: 9, foreignRecords: 0, invalidOrRejectedRows: 0, normalized: 9, uniqueObservations: 9, droppedDuplicates: 0, written: 9, requestedFrom: null, requestedTo: null });
     expect(mismatch.result).toBe("SQLITE_VERIFY_FAIL");
     store.close();
   });

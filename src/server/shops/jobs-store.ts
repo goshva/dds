@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { migrate, observationHash, type JobStatus } from "./jobs-schema";
+import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from "./jobs-schema";
 
 export interface NormalizedObservation {
   tsMs: number | null;
@@ -9,30 +9,40 @@ export interface NormalizedObservation {
 }
 
 export interface JobRecord {
-  id: string;
-  shopNo: string;
-  datasetId: number;
+  id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
+  status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number;
+  pagesCount: number; errorMessage: string | null; createdAt: string;
+}
+
+export interface VerifyExpectation {
+  rowsReceived: number;
+  foreignRecords: number;
+  invalidOrRejectedRows: number;
+  normalized: number;
+  uniqueObservations: number;
+  droppedDuplicates: number;
+  written: number;
   requestedFrom: string | null;
   requestedTo: string | null;
-  pageSize: number;
-  status: JobStatus;
-  startedAt: string | null;
-  finishedAt: string | null;
-  rowsReceived: number;
-  observationsCount: number;
-  pagesCount: number;
-  errorMessage: string | null;
-  createdAt: string;
 }
+
+export interface VerifyResult {
+  runId: string; shopNo: string; table: string;
+  rowsReceived: number; foreignRecords: number; invalidOrRejectedRows: number; normalized: number;
+  uniqueObservations: number; droppedDuplicates: number; written: number; stored: number; readBack: number;
+  sqliteForeign: number; sqliteDuplicates: number; sqliteUniqueHashes: number;
+  firstTs: string | null; lastTs: string | null; boundsWithinRange: boolean; hashSetMatches: boolean;
+  balanceOk: boolean; countsMatch: boolean;
+  result: "SQLITE_VERIFY_PASS" | "SQLITE_VERIFY_FAIL" | "VERIFICATION_INCOMPLETE";
+}
+
+const dayStartMs = (date: string): number => Date.parse(`${date}T00:00:00.000Z`);
+const dayEndMs = (date: string): number => Date.parse(`${date}T23:59:59.999Z`);
 
 export class JobsStore {
   private readonly db: Database;
 
-  constructor(path: string) {
-    this.db = new Database(path, { create: true });
-    migrate(this.db);
-  }
-
+  constructor(path: string) { this.db = new Database(path, { create: true }); migrate(this.db); }
   close(): void { this.db.close(); }
 
   createJob(input: { id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number }): JobRecord {
@@ -52,17 +62,13 @@ export class JobsStore {
   }
 
   updateJob(id: string, patch: Partial<{ status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number; pagesCount: number; errorMessage: string | null }>): void {
-    const fields: string[] = []; const values: Array<string | number | null> = [];
     const map: Record<string, string> = { status: "status", startedAt: "started_at", finishedAt: "finished_at", rowsReceived: "rows_received", observationsCount: "observations_count", pagesCount: "pages_count", errorMessage: "error_message" };
-    for (const [key, column] of Object.entries(map)) {
-      const value = (patch as Record<string, unknown>)[key];
-      if (value !== undefined) { fields.push(`${column} = ?`); values.push(value as string | number | null); }
-    }
+    const fields: string[] = []; const values: Array<string | number | null> = [];
+    for (const [key, column] of Object.entries(map)) { const value = (patch as Record<string, unknown>)[key]; if (value !== undefined) { fields.push(`${column} = ?`); values.push(value as string | number | null); } }
     if (fields.length === 0) return;
     this.db.query(`UPDATE extraction_jobs SET ${fields.join(", ")} WHERE id = ?`).run(...values, id);
   }
 
-  /** Незавершённые задания помечаются INTERRUPTED: автоматический повтор выгрузки не выполняется. */
   recoverInterrupted(): number {
     const stale = this.db.query(`SELECT id FROM extraction_jobs WHERE status IN ('QUEUED','PREFLIGHT','RUNNING','NORMALIZING','SAVING','VERIFYING')`).all() as Array<{ id: string }>;
     for (const job of stale) {
@@ -80,15 +86,15 @@ export class JobsStore {
     return this.db.query(`SELECT at, level, message FROM extraction_events WHERE run_id = ? ORDER BY id ASC LIMIT ?`).all(runId, limit) as Array<{ at: string; level: string; message: string }>;
   }
 
-  /** Запись наблюдений: дубли внутри run отсекаются уникальным индексом по хешу наблюдения. */
+  /** Запись наблюдений в одной транзакции: либо все строки, либо ни одной (частичной записи не остаётся). */
   saveObservations(runId: string, shopNo: string, observations: NormalizedObservation[]): number {
     const insert = this.db.query(`INSERT OR IGNORE INTO shop_observations (run_id, shop_no, ts_ms, ts_iso, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered, observation_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const createdAt = new Date().toISOString();
     let inserted = 0;
     this.db.transaction(() => {
       for (const observation of observations) {
-        const values = [observation.metrics.qty_collected ?? null, observation.metrics.restr_orders ?? null, observation.metrics.was_collected ?? null, observation.metrics.darkkitchen_ordered ?? null];
-        const hash = observationHash([runId, shopNo, observation.tsMs, observation.rowsTotal, ...values]);
+        const values = OBSERVATION_METRICS.map((metric) => observation.metrics[metric] ?? null);
+        const hash = observationHash(runId, shopNo, observation);
         const result = insert.run(runId, shopNo, observation.tsMs, observation.tsIso, observation.rowsTotal, ...values, hash, createdAt);
         inserted += Number(result.changes ?? 0);
       }
@@ -109,25 +115,37 @@ export class JobsStore {
       .map((row) => ({ checkName: String(row.check_name), status: String(row.status), expected: row.expected_value, actual: row.actual_value, details: row.details }));
   }
 
-  /** Независимое чтение записанных данных: PASS только при согласованности всех обязательных показателей. */
-  verifyStorage(runId: string, shopNo: string, expected: { normalized: number; uniqueObservations: number; droppedDuplicates: number; written: number }): Record<string, unknown> {
+  /** Независимое чтение + баланс строк + диапазон: PASS возможен только при полном наборе доказательств. */
+  verifyStorage(runId: string, shopNo: string, expected: VerifyExpectation | null): VerifyResult {
+    const base: VerifyResult = {
+      runId, shopNo, table: "shop_observations",
+      rowsReceived: expected?.rowsReceived ?? 0, foreignRecords: expected?.foreignRecords ?? 0, invalidOrRejectedRows: expected?.invalidOrRejectedRows ?? 0,
+      normalized: expected?.normalized ?? 0, uniqueObservations: expected?.uniqueObservations ?? 0, droppedDuplicates: expected?.droppedDuplicates ?? 0,
+      written: expected?.written ?? 0, stored: 0, readBack: 0, sqliteForeign: 0, sqliteDuplicates: 0, sqliteUniqueHashes: 0,
+      firstTs: null, lastTs: null, boundsWithinRange: false, hashSetMatches: false, balanceOk: false, countsMatch: false,
+      result: "VERIFICATION_INCOMPLETE",
+    };
+    if (!expected) return base; // нет ожиданий — доказать нечего
     const stored = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no = ?`).get(runId, shopNo) as { count: number }).count);
     const readBack = Number((this.db.query(`SELECT COUNT(1) AS count FROM shop_observations WHERE shop_no = ? AND run_id = ?`).get(shopNo, runId) as { count: number }).count);
-    const foreign = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no <> ?`).get(runId, shopNo) as { count: number }).count);
-    const duplicates = Number((this.db.query(`SELECT COUNT(*) AS count FROM (SELECT observation_hash FROM shop_observations WHERE run_id = ? GROUP BY observation_hash HAVING COUNT(*) > 1)`).get(runId) as { count: number }).count);
-    const bounds = this.db.query(`SELECT COUNT(DISTINCT ts_ms) AS marks, MIN(ts_ms) AS firstTs, MAX(ts_ms) AS lastTs FROM shop_observations WHERE run_id = ?`).get(runId) as { marks: number; firstTs: number | null; lastTs: number | null };
-    const uniqueTimestamps = Number(bounds.marks ?? 0);
-    const boundsPresent = expected.normalized === 0 || (bounds.firstTs !== null && bounds.lastTs !== null);
-    const countsMatch = stored === expected.normalized && readBack === stored && expected.written === expected.normalized && foreign === 0 && duplicates === 0 && uniqueTimestamps === expected.normalized && expected.uniqueObservations === expected.normalized && boundsPresent;
-    return {
-      runId, shopNo, table: "shop_observations",
-      normalized: expected.normalized, uniqueObservations: expected.uniqueObservations, droppedDuplicates: expected.droppedDuplicates,
-      written: expected.written, stored, readBack, foreignRecords: foreign, duplicates, uniqueTimestamps,
-      firstTs: bounds.firstTs === null ? null : new Date(Number(bounds.firstTs)).toISOString(),
-      lastTs: bounds.lastTs === null ? null : new Date(Number(bounds.lastTs)).toISOString(),
-      boundsPresent, countsMatch,
-      result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL",
-    };
+    const sqliteForeign = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no <> ?`).get(runId, shopNo) as { count: number }).count);
+    const sqliteDuplicates = Number((this.db.query(`SELECT COUNT(*) AS count FROM (SELECT observation_hash FROM shop_observations WHERE run_id = ? GROUP BY observation_hash HAVING COUNT(*) > 1)`).get(runId) as { count: number }).count);
+    const sqliteUniqueHashes = Number((this.db.query(`SELECT COUNT(DISTINCT observation_hash) AS count FROM shop_observations WHERE run_id = ?`).get(runId) as { count: number }).count);
+    const bounds = this.db.query(`SELECT MIN(ts_ms) AS firstTs, MAX(ts_ms) AS lastTs FROM shop_observations WHERE run_id = ?`).get(runId) as { firstTs: number | null; lastTs: number | null };
+    const firstTs = bounds.firstTs === null ? null : new Date(Number(bounds.firstTs)).toISOString();
+    const lastTs = bounds.lastTs === null ? null : new Date(Number(bounds.lastTs)).toISOString();
+
+    const balanceOk = expected.rowsReceived === expected.foreignRecords + expected.invalidOrRejectedRows + expected.normalized + expected.droppedDuplicates;
+    const lower = expected.requestedFrom === null ? null : dayStartMs(expected.requestedFrom);
+    const upper = expected.requestedTo === null ? null : dayEndMs(expected.requestedTo);
+    const boundsWithinRange = expected.normalized === 0
+      ? true
+      : bounds.firstTs !== null && bounds.lastTs !== null && (lower === null || Number(bounds.firstTs) >= lower) && (upper === null || Number(bounds.lastTs) <= upper);
+    const hashSetMatches = sqliteUniqueHashes === expected.normalized && stored === expected.normalized;
+    const countsMatch = balanceOk && stored === expected.normalized && readBack === stored && expected.written === expected.normalized
+      && expected.uniqueObservations === expected.normalized && sqliteForeign === 0 && sqliteDuplicates === 0 && boundsWithinRange && hashSetMatches;
+
+    return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
   }
 
   readObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
