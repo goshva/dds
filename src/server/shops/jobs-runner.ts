@@ -1,5 +1,9 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
 import { normalizeObservation, observationHash } from "./jobs-schema";
+/** Ошибка финализации: терминальный статус не удалось зафиксировать штатным путём. */
+export class FinalizationError extends Error {
+  constructor(message: string) { super(message); this.name = "FinalizationError"; }
+}
 import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
 export interface PreflightReport {
@@ -80,7 +84,6 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       });
       return chain;
     },
-
     cancel(jobId) {
       const job = store.getJob(jobId);
       if (!job || !ACTIVE_STATUSES.includes(job.status)) return false;
@@ -89,10 +92,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       store.appendEvent(jobId, "WARN", `CANCELLATION REQUESTED (стадия ${job.status})`);
       return true;
     },
-
     pending() { return queued; },
   };
-
   async function execute(jobId: string): Promise<void> {
     const job = store.getJob(jobId);
     if (!job) return;
@@ -114,7 +115,8 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
         throw error;
       }
     };    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
-    if (isCancelled(jobId) || job.status === "CANCELLED") { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); finalize("CANCELLED", "cancelled before start"); return; }
+    if (["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"].includes(job.status)) { store.appendEvent(jobId, "INFO", `TASK SKIPPED: уже терминально (${job.status})`); return; }
+    if (isCancelled(jobId)) { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); finalize("CANCELLED", "cancelled before start"); return; }
     try {
       store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
       store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
@@ -122,7 +124,6 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       assertActive(jobId, "PREFLIGHT");
       store.appendEvent(jobId, report.sourceAvailable ? "SUCCESS" : "WARN", `PREFLIGHT: ${report.sourceAvailable ? "OK" : "SOURCE UNAVAILABLE"} totalRows=${report.totalRawRows} marks=${report.uniqueTimestamps}`);
       if (!report.sourceAvailable) { finalize("FAILED", "SOURCE_NOT_AVAILABLE"); store.appendEvent(jobId, "ERROR", "SOURCE_NOT_AVAILABLE"); return; }
-
       store.updateJob(jobId, { status: "RUNNING" });
       const fetched = await adapter.fetch(input, {
         pageSize: job.pageSize,
@@ -134,7 +135,6 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       assertActive(jobId, "FETCH");
       store.appendEvent(jobId, "INFO", `RAW ROWS: ${fetched.rowsReceived}; повторов: ${fetched.retries}`);
       store.updateJob(jobId, { rowsReceived: fetched.rowsReceived, pagesCount: fetched.pages.length });
-
       store.updateJob(jobId, { status: "NORMALIZING" });
       store.appendEvent(jobId, fetched.foreignRecords === 0 ? "SUCCESS" : "ERROR", `ISOLATION CHECK: ${fetched.foreignRecords === 0 ? "PASS" : `FAIL (${fetched.foreignRecords})`}`);
       if (fetched.foreignRecords > 0) { finalize("FAILED", "MIXED_DATA"); return; }

@@ -63,23 +63,36 @@ export class JobsStore {
     })();
     return { created, activeJobId };
   }
-  /** Атомарная финализация: retry_summary и терминальный статус фиксируются одной транзакцией. */
-  finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): void {
+  /** Атомарная финализация: проверка терминальности, summary и статус — в одной транзакции. */
+  finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): "FINALIZED" | "JOB_ALREADY_FINALIZED" | "UNKNOWN_JOB" {
+    const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
+    let outcome: "FINALIZED" | "JOB_ALREADY_FINALIZED" | "UNKNOWN_JOB" = "UNKNOWN_JOB";
     this.db.transaction(() => {
+      const row = this.db.query(`SELECT status FROM extraction_jobs WHERE id = ?`).get(input.runId) as { status: string } | null;
+      if (!row) { outcome = "UNKNOWN_JOB"; return; }
+      if (terminal.includes(row.status)) { outcome = "JOB_ALREADY_FINALIZED"; return; }
       this.db.query(`DELETE FROM extraction_quality WHERE run_id = ? AND check_name = 'retry_summary'`).run(input.runId);
       this.db.query(`INSERT INTO extraction_quality (run_id, check_name, status, expected_value, actual_value, details, created_at) VALUES (?, 'retry_summary', 'INFO', NULL, ?, ?, ?)`)
         .run(input.runId, String(input.counters.totalRetries), JSON.stringify({ runId: input.runId, ...input.counters }), new Date().toISOString());
-      this.db.query(`UPDATE extraction_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ?`).run(input.status, new Date().toISOString(), input.errorMessage, input.runId);
+      this.db.query(`UPDATE extraction_jobs SET status = ?, finished_at = ?, error_message = ? WHERE id = ? AND status NOT IN (${terminal.map(() => "?").join(", ")})`)
+        .run(input.status, new Date().toISOString(), input.errorMessage, input.runId, ...terminal);
+      outcome = "FINALIZED";
     })();
+    return outcome;
   }
-  /** Идемпотентная запись итоговой retry-статистики задания: повторные вызовы не создают дублей. */
-  saveRetrySummary(runId: string, counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number }): void {
-    this.db.transaction(() => {
-      this.db.query(`DELETE FROM extraction_quality WHERE run_id = ? AND check_name = 'retry_summary'`).run(runId);
-      this.saveQuality(runId, [{ name: "retry_summary", status: "INFO", details: { runId, ...counters } }]);
-    })();
+  /** Аварийная best-effort фиксация: задание не должно зависнуть в активном статусе. Фиктивная summary не создаётся. */
+  markFinalizationFailed(runId: string, code: string): boolean {
+    const terminal = ["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"];
+    try {
+      const result = this.db.query(`UPDATE extraction_jobs SET status = 'FAILED', finished_at = ?, error_message = ? WHERE id = ? AND status NOT IN (${terminal.map(() => "?").join(", ")})`)
+        .run(new Date().toISOString(), `FINALIZATION_FAILED: ${code}`, runId, ...terminal);
+      try { this.appendEvent(runId, "ERROR", `FINALIZATION FAILED: ${code}`); } catch { /* журнал недоступен */ }
+      return Number(result.changes ?? 0) > 0;
+    } catch {
+      return false;
+    }
   }
-  listJobs(limit = 50): JobRecord[] {
+    listJobs(limit = 50): JobRecord[] {
     return (this.db.query(`SELECT * FROM extraction_jobs ORDER BY created_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>).map(mapJob);
   }
   updateJob(id: string, patch: Partial<{ status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number; pagesCount: number; errorMessage: string | null }>): void {
@@ -175,12 +188,10 @@ export class JobsStore {
       && expected.uniqueObservations === expected.normalized && sqliteForeign === 0 && sqliteDuplicates === 0 && boundsWithinRange && hashSetMatches;
     return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, missingHashes, extraHashes, recomputedMismatches, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
   }
-
   readObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
     return this.db.query(`SELECT ts_iso, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered FROM shop_observations WHERE run_id = ? ORDER BY ts_ms ASC LIMIT ?`).all(runId, limit) as Array<Record<string, unknown>>;
   }
 }
-
 function mapJob(row: Record<string, unknown>): JobRecord {
   return {
     id: String(row.id), shopNo: String(row.shop_no), datasetId: Number(row.dataset_id),
