@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { JobsStore, type NormalizedObservation, type VerifyExpectation } from "../../src/server/shops/jobs-store";
 import { observationHash, normalizeObservation } from "../../src/server/shops/jobs-schema";
 import { createRunner, type SourceAdapter } from "../../src/server/shops/jobs-runner";
+import { createRetryContext } from "../../src/server/shops/retry-context";
 import { createSupersetAdapter, parseTimestamp, SupersetHttpError, ChartApiError, type HttpTransport } from "../../src/server/shops/superset-adapter";
 import type { RetryEvent } from "../../src/server/shops/jobs-runner";
 const dirs: string[] = [];
@@ -129,7 +130,7 @@ describe("2.2.1 retry policy: фактические вызовы транспо
       if (item instanceof Error) throw item;
       return { status: item.status, body: item.body ?? { result: [{ data: [] }] } };
     };
-    return { async get() { return next(); }, async post() { return next(); } };
+    return { async authenticate() { return { status: 200, body: null }; }, async get() { return next(); }, async post() { return next(); } };
   }
   const columns = { result: [{ columns: ["shopno", "date_order", "qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"].map((column_name) => ({ column_name })) }] };
   const okBody = { result: [{ data: [{ shopno: "8145", date_order: 1795772773007, rows_total: 1, sum_qty_collected: 1, sum_restr_orders: 2, sum_was_collected: 3, sum_darkkitchen_ordered: 4 }] }] };
@@ -138,7 +139,7 @@ describe("2.2.1 retry policy: фактические вызовы транспо
     const adapter = createSupersetAdapter({ transport: transportWith(sequence, counter), sleep: async () => {}, pauseMs: 0 });
     const events: RetryEvent[] = [];
     const tally = () => ({ loginRetries: events.filter((event) => event.stage === "login").length, metadataRetries: events.filter((event) => event.stage === "metadata").length, fetchRetries: events.filter((event) => event.stage === "fetch").length, totalRetries: events.length });
-    try { await adapter.preflight({ shopNo: "8145", datasetId: 3035, from: null, to: null }, { runId: "run-test", onRetry: (event) => events.push(event) }); return { status: "ok" as const, calls: counter.calls, counters: tally() }; }
+    try { await adapter.preflight({ shopNo: "8145", datasetId: 3035, from: null, to: null }, { retryContext: createRetryContext("run-test", (event) => events.push(event) )}); return { status: "ok" as const, calls: counter.calls, counters: tally() }; }
     catch (error) { return { status: "error" as const, calls: counter.calls, error: String((error as Error).message), counters: tally() }; }
   };
   test("200 → 2 вызова; 400/401/403 → 1 вызов без повторов", async () => {

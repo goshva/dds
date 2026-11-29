@@ -1,19 +1,16 @@
 import { Database } from "bun:sqlite";
 import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from "./jobs-schema";
-
 export interface NormalizedObservation {
   tsMs: number | null;
   tsIso: string | null;
   rowsTotal: number | null;
   metrics: Record<string, number | null>;
 }
-
 export interface JobRecord {
   id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
   status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number;
   pagesCount: number; errorMessage: string | null; createdAt: string;
 }
-
 export interface VerifyExpectation {
   rowsReceived: number;
   foreignRecords: number;
@@ -26,7 +23,6 @@ export interface VerifyExpectation {
   requestedTo: string | null;
   expectedHashes: string[];
 }
-
 export interface VerifyResult {
   runId: string; shopNo: string; table: string;
   rowsReceived: number; foreignRecords: number; invalidOrRejectedRows: number; normalized: number;
@@ -37,13 +33,10 @@ export interface VerifyResult {
   balanceOk: boolean; countsMatch: boolean;
   result: "SQLITE_VERIFY_PASS" | "SQLITE_VERIFY_FAIL" | "VERIFICATION_INCOMPLETE";
 }
-
 const dayStartMs = (date: string): number => Date.parse(`${date}T00:00:00.000Z`);
 const dayEndMs = (date: string): number => Date.parse(`${date}T23:59:59.999Z`);
-
 export class JobsStore {
   private readonly db: Database;
-
   constructor(path: string) { this.db = new Database(path, { create: true }); migrate(this.db); }
   close(): void { this.db.close(); }
 
@@ -72,6 +65,14 @@ export class JobsStore {
       created = true;
     })();
     return { created, activeJobId };
+  }
+
+  /** Идемпотентная запись итоговой retry-статистики задания: повторные вызовы не создают дублей. */
+  saveRetrySummary(runId: string, counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number }): void {
+    this.db.transaction(() => {
+      this.db.query(`DELETE FROM extraction_quality WHERE run_id = ? AND check_name = 'retry_summary'`).run(runId);
+      this.saveQuality(runId, [{ name: "retry_summary", status: "INFO", details: { runId, ...counters } }]);
+    })();
   }
 
   listJobs(limit = 50): JobRecord[] {

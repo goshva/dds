@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { createSupersetAdapter, newRetryCounters, type HttpTransport } from "../../src/server/shops/superset-adapter";
+import { createRetryContext } from "../../src/server/shops/retry-context";
+import { createSupersetAdapter, type HttpTransport } from "../../src/server/shops/superset-adapter";
 import type { RetryEvent } from "../../src/server/shops/jobs-runner";
+import { newRetryCounters } from "../../src/server/shops/retry-context";
 
 const metrics = ["qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"];
 const columns = { result: [{ columns: ["shopno", "date_order", ...metrics].map((column_name) => ({ column_name })) }] };
@@ -14,7 +16,7 @@ function sequenceTransport(sequence: Array<{ status: number; body?: unknown } | 
     if (item instanceof Error) throw item;
     return { status: item.status, body: item.body ?? okBody };
   };
-  return { async get() { return next(); }, async post() { return next(); } };
+  return { async authenticate() { return { status: 200, body: null }; }, async get() { return next(); }, async post() { return next(); } };
 }
 
 /** Ответы выдаются по индексу вызова: параллельные контексты не перемешивают данные. */
@@ -25,7 +27,7 @@ function perCallTransport(responses: Array<{ status: number; body?: unknown } | 
     if (item instanceof Error) throw item;
     return { status: item.status, body: item.body ?? okBody };
   };
-  return { async get() { return next(); }, async post() { return next(); } };
+  return { async authenticate() { return { status: 200, body: null }; }, async get() { return next(); }, async post() { return next(); } };
 }
 
 describe("ITERATION B — изоляция retry counters по runId", () => {
@@ -34,11 +36,11 @@ describe("ITERATION B — изоляция retry counters по runId", () => {
     // run-A: 3 повтора (500 → 429 → 502 → 200); run-B: 0 повторов
     const adapter = createSupersetAdapter({ transport: sequenceTransport([{ status: 500 }, { status: 429 }, { status: 502 }, { status: 200, body: okBody }], counter), sleep: async () => {}, pauseMs: 0, maxAttempts: 4 });
     const eventsA: RetryEvent[] = [];
-    const resultA = await adapter.fetch(input, { pageSize: 1000, maxPages: 3, runId: "run-A", onRetry: (event) => eventsA.push(event), onPage: () => {} });
+    const resultA = await adapter.fetch(input, { pageSize: 1000, maxPages: 3, retryContext: createRetryContext("run-A", (event) => eventsA.push(event)), onPage: () => {} });
     const counterB = { calls: 0 };
     const adapterB = createSupersetAdapter({ transport: perCallTransport([{ status: 200, body: okBody }], counterB), sleep: async () => {}, pauseMs: 0 });
     const eventsB: RetryEvent[] = [];
-    const resultB = await adapterB.fetch(input, { pageSize: 1000, maxPages: 3, runId: "run-B", onRetry: (event) => eventsB.push(event), onPage: () => {} });
+    const resultB = await adapterB.fetch(input, { pageSize: 1000, maxPages: 3, retryContext: createRetryContext("run-B", (event) => eventsB.push(event)), onPage: () => {} });
 
     expect(resultA.fetchRetries).toBe(3);
     expect(resultA.retries).toBe(3);
@@ -54,8 +56,8 @@ describe("ITERATION B — изоляция retry counters по runId", () => {
     const slow = createSupersetAdapter({ transport: perCallTransport([{ status: 500 }, { status: 200, body: okBody }], { calls: 0 }), sleep: async () => {}, pauseMs: 0 });
     const eventsA: RetryEvent[] = []; const eventsB: RetryEvent[] = [];
     const [resultA, resultB] = await Promise.all([
-      slow.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-A", onRetry: (event) => eventsA.push(event), onPage: () => {} }),
-      adapter.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-B", onRetry: (event) => eventsB.push(event), onPage: () => {} }),
+      slow.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-A", (event) => eventsA.push(event)), onPage: () => {} }),
+      adapter.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-B", (event) => eventsB.push(event)), onPage: () => {} }),
     ]);
     expect(resultA.retries).toBe(1);
     expect(resultB.retries).toBe(0);
@@ -67,18 +69,18 @@ describe("ITERATION B — изоляция retry counters по runId", () => {
   test("B3: повторный запуск на том же экземпляре начинается с нуля", async () => {
     const counter = { calls: 0 };
     const adapter = createSupersetAdapter({ transport: sequenceTransport([{ status: 500 }, { status: 200, body: okBody }, { status: 200, body: okBody }], counter), sleep: async () => {}, pauseMs: 0 });
-    const first = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-A", onPage: () => {} });
-    const second = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-A-again", onPage: () => {} });
+    const first = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-A"), onPage: () => {} });
+    const second = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-A-again"), onPage: () => {} });
     expect(first.retries).toBe(1);
     expect(second.retries).toBe(0);
   });
 
   test("B4: отсутствие event bridge не ломает счётчики и не подавляет ошибки", async () => {
     const adapter = createSupersetAdapter({ transport: sequenceTransport([{ status: 500 }, { status: 200, body: okBody }], { calls: 0 }), sleep: async () => {}, pauseMs: 0 });
-    const result = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-no-bridge", onPage: () => {} });
+    const result = await adapter.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-no-bridge"), onPage: () => {} });
     expect(result.retries).toBe(1);
     const failing = createSupersetAdapter({ transport: sequenceTransport([{ status: 401 }], { calls: 0 }), sleep: async () => {}, pauseMs: 0 });
-    await expect(failing.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-401", onPage: () => {} })).rejects.toThrow("SUPERSET_HTTP_401");
+    await expect(failing.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-401"), onPage: () => {} })).rejects.toThrow("SUPERSET_HTTP_401");
   });
 
   test("B5: totalRetries равен сумме категорий, двойного учёта нет", async () => {
@@ -88,11 +90,11 @@ describe("ITERATION B — изоляция retry counters по runId", () => {
     // metadata-повтор (dataset detail 500) — отдельный запуск
     const metaCounter = { calls: 0 };
     const metaAdapter = createSupersetAdapter({ transport: sequenceTransport([{ status: 500 }, { status: 200, body: columns }], metaCounter), sleep: async () => {}, pauseMs: 0 });
-    await metaAdapter.preflight(input, { runId: "run-sum", onRetry: (event) => events.push(event) });
+    await metaAdapter.preflight(input, { retryContext: createRetryContext("run-sum", (event) => events.push(event) )});
     // два fetch-повтора (page 500, 429) — тот же runId, отдельный контекст
     const fetchCounter = { calls: 0 };
     const fetchAdapter = createSupersetAdapter({ transport: sequenceTransport([{ status: 500 }, { status: 429 }, { status: 200, body: okBody }], fetchCounter), sleep: async () => {}, pauseMs: 0 });
-    const result = await fetchAdapter.fetch(input, { pageSize: 1000, maxPages: 2, runId: "run-sum", onRetry: (event) => events.push(event), onPage: () => {} });
+    const result = await fetchAdapter.fetch(input, { pageSize: 1000, maxPages: 2, retryContext: createRetryContext("run-sum", (event) => events.push(event)), onPage: () => {} });
     expect(result.metadataRetries! + result.fetchRetries! + result.loginRetries!).toBe(result.retries);
     expect(result.fetchRetries).toBe(2);
     expect(result.loginRetries).toBe(0);

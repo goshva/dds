@@ -1,5 +1,6 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
 import { normalizeObservation, observationHash } from "./jobs-schema";
+import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
 
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
 
@@ -35,12 +36,12 @@ export interface FetchResult {
   fetchRetries?: number;
 }
 
-export interface RetryEvent { stage: "login" | "metadata" | "fetch"; attempt: number; status?: number }
+export type { RetryEvent } from "./retry-context";
 
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
 export interface SourceAdapter {
-  preflight(input: PreflightInput, options?: { runId?: string; onRetry?: (event: RetryEvent) => void }): Promise<PreflightReport>;
-  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean; runId?: string; onRetry?: (event: RetryEvent) => void }): Promise<FetchResult>;
+  preflight(input: PreflightInput, options?: { runId?: string; onRetry?: (event: RetryEvent) => void; retryContext?: RetryContext }): Promise<PreflightReport>;
+  fetch(input: PreflightInput, options: { pageSize: number; maxPages: number; onPage: (page: PageResult) => void; isCancelled?: () => boolean; runId?: string; onRetry?: (event: RetryEvent) => void; retryContext?: RetryContext }): Promise<FetchResult>;
 }
 
 export interface RunOptions { pageSize: number; maxPages: number }
@@ -112,20 +113,29 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
     if (!job) return;
     if (isCancelled(jobId) || job.status === "CANCELLED") { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); return; }
     const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
+    // Один RetryContext на весь жизненный цикл задания: preflight и fetch пишут в одни счётчики.
+    const context = createRetryContext(jobId);
+    let finalized = false;
+    const finalize = (status: "SUCCESS" | "PARTIAL" | "NO_DATA" | "FAILED" | "CANCELLED" | "INTERRUPTED", errorMessage?: string): void => {
+      if (finalized) return;
+      finalized = true;
+      store.saveRetrySummary(jobId, context.counters);
+      store.appendEvent(jobId, "INFO", `RETRY SUMMARY login=${context.counters.loginRetries} metadata=${context.counters.metadataRetries} fetch=${context.counters.fetchRetries} total=${context.counters.totalRetries}`);
+      store.updateJob(jobId, errorMessage === undefined ? { status, finishedAt: new Date().toISOString() } : { status, finishedAt: new Date().toISOString(), errorMessage });
+    };
     try {
       store.updateJob(jobId, { status: "PREFLIGHT", startedAt: new Date().toISOString() });
       store.appendEvent(jobId, "INFO", "PREFLIGHT: START");
-      const report = await adapter.preflight(input, { runId: jobId, onRetry: (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`) });
+      const report = await adapter.preflight(input, { retryContext: context });
       assertActive(jobId, "PREFLIGHT");
       store.appendEvent(jobId, report.sourceAvailable ? "SUCCESS" : "WARN", `PREFLIGHT: ${report.sourceAvailable ? "OK" : "SOURCE UNAVAILABLE"} totalRows=${report.totalRawRows} marks=${report.uniqueTimestamps}`);
-      if (!report.sourceAvailable) { store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: "SOURCE_NOT_AVAILABLE" }); store.appendEvent(jobId, "ERROR", "SOURCE_NOT_AVAILABLE"); return; }
+      if (!report.sourceAvailable) { finalize("FAILED", "SOURCE_NOT_AVAILABLE"); store.appendEvent(jobId, "ERROR", "SOURCE_NOT_AVAILABLE"); return; }
 
       store.updateJob(jobId, { status: "RUNNING" });
       const fetched = await adapter.fetch(input, {
         pageSize: job.pageSize,
         maxPages: options.maxPages,
-        runId: jobId,
-        onRetry: (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`),
+        retryContext: context,
         isCancelled: () => isCancelled(jobId),
         onPage: (page) => { if (isCancelled(jobId)) throw new CancelledError(); store.appendEvent(jobId, "INFO", `PAGE ${page.page}: ${page.rows} ROWS`); },
       });
@@ -135,7 +145,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
 
       store.updateJob(jobId, { status: "NORMALIZING" });
       store.appendEvent(jobId, fetched.foreignRecords === 0 ? "SUCCESS" : "ERROR", `ISOLATION CHECK: ${fetched.foreignRecords === 0 ? "PASS" : `FAIL (${fetched.foreignRecords})`}`);
-      if (fetched.foreignRecords > 0) { store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: "MIXED_DATA" }); return; }
+      if (fetched.foreignRecords > 0) { finalize("FAILED", "MIXED_DATA"); return; }
       store.appendEvent(jobId, "INFO", `NORMALIZED: ${fetched.observations.length}; дублей отброшено: ${fetched.droppedDuplicates}; меток invalid/missing: ${fetched.invalidTimestamps}/${fetched.missingTimestamps}`);
       assertActive(jobId, "NORMALIZING");
 
@@ -176,12 +186,12 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
 
       const timestampsOk = fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0;
       const status = fetched.observations.length === 0 ? "NO_DATA" : verify.result === "SQLITE_VERIFY_PASS" && fetched.countsConsistent && fetched.paginationComplete && timestampsOk ? "SUCCESS" : "PARTIAL";
-      store.updateJob(jobId, { status, finishedAt: new Date().toISOString() });
+      finalize(status);
       store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}${status === "PARTIAL" ? ` (verify=${verify.result})` : ""}`);
     } catch (error) {
       if (error instanceof CancelledError) return; // CANCELLED уже зафиксирован отменой
       const message = String((error as Error).message ?? error).slice(0, 300);
-      store.updateJob(jobId, { status: "FAILED", finishedAt: new Date().toISOString(), errorMessage: message });
+      finalize("FAILED", message);
       store.appendEvent(jobId, "ERROR", `TASK FAILED: ${message}`);
     }
   }
