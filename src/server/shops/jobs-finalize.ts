@@ -44,3 +44,8 @@ export function markFinalizationFailedInDb(db: Database, runId: string, code: st
     return { status: "PERSISTENCE_UNAVAILABLE", errorCode: `${code}:${String((error as Error).message).slice(0, 60)}` };
   }
 }
+
+/** Ошибка финализации: терминальный статус не удалось зафиксировать штатным путём. */
+export class FinalizationError extends Error {
+  constructor(message: string) { super(message); this.name = "FinalizationError"; }
+}

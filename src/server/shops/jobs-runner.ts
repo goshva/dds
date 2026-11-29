@@ -1,10 +1,7 @@
 import type { JobsStore, NormalizedObservation } from "./jobs-store";
 import { normalizeObservation, observationHash } from "./jobs-schema";
-/** Ошибка финализации: терминальный статус не удалось зафиксировать штатным путём. */
-export class FinalizationError extends Error {
-  constructor(message: string) { super(message); this.name = "FinalizationError"; }
-}
 import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
+import { FinalizationError } from "./jobs-finalize";
 export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
 export interface PreflightReport {
   shopNo: string;
@@ -195,6 +192,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       finalize(status);
       store.appendEvent(jobId, status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${status}${status === "PARTIAL" ? ` (verify=${verify.result})` : ""}`);
     } catch (error) {
+      if (error instanceof FinalizationError) throw error; // повторная финализация и повторный fallback запрещены
       if (error instanceof CancelledError) { finalize("CANCELLED", "cancelled during execution"); return; }
       const message = String((error as Error).message ?? error).slice(0, 300);
       finalize("FAILED", message);
