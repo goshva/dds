@@ -88,6 +88,23 @@ describe("FE-2 — Lookup client: A-01…A-10", () => {
     expect(calls[0]!.url).toBe("/api/multi-shop/shops/08145");   // число не подставляется, нули сохранены
   });
 
+  test("FE-2.1: согласованность HTTP-статуса и envelope", async () => {
+    const cases: Array<[number, unknown, string]> = [
+      [503, found(), "ERROR"],                                   // HTTP 503 + SHOP_FOUND
+      [200, notAvailable("UNKNOWN_SHOP"), "ERROR"],              // HTTP 200 + UNKNOWN_SHOP
+      [200, notAvailable("INVALID_SHOPNO"), "ERROR"],
+      [404, notAvailable("SHOP_NOT_A_CODE"), "ERROR"],
+      [404, notAvailable("UNKNOWN_SHOP"), "NOT_FOUND"],          // согласованная пара
+      [400, notAvailable("INVALID_SHOPNO"), "INVALID"],
+      [503, notAvailable("SOURCE_UNAVAILABLE"), "UNAVAILABLE"],
+      [200, found(), "FOUND"],
+    ];
+    for (const [status, body, expected] of cases) {
+      const { fetchImpl } = mockFetch({ status, body });
+      expect(String((await lookupShop("8145", { fetchImpl })).outcome)).toBe(expected);
+    }
+  });
+
   test("клиент не пишет в storage и не меняет URL", async () => {
     const { fetchImpl } = mockFetch({ status: 200, body: found() });
     const before = globalThis.location?.hash;

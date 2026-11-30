@@ -29,11 +29,14 @@ function reasonOf(envelope: Envelope | null): string | undefined {
 }
 
 /** Разбор ответа: код берётся из data.code/error.code; успех требует status=ok, SHOP_FOUND и совпадения ShopNo. */
-export function interpretShopLookup(body: unknown, requestedShopNo: string): ShopLookupResult {
+export function interpretShopLookup(body: unknown, requestedShopNo: string, httpStatus?: number): ShopLookupResult {
   if (body === null || typeof body !== "object") return { outcome: "ERROR", shopNo: requestedShopNo, reason: "INVALID_ENVELOPE" };
   const envelope = body as Envelope;
   const reason = reasonOf(envelope);
   const code = typeof envelope.data?.code === "string" ? envelope.data.code : typeof envelope.error?.code === "string" ? envelope.error.code : null;
+  // Согласованность HTTP-статуса и envelope: только парные комбинации считаются достоверными.
+  const expectedCode = httpStatus === 200 ? "SHOP_FOUND" : httpStatus === 400 ? "INVALID_SHOPNO" : httpStatus === 404 ? "UNKNOWN_SHOP" : httpStatus === 503 ? "SOURCE_UNAVAILABLE" : null;
+  if (expectedCode === null || code !== expectedCode) return { outcome: "ERROR", shopNo: requestedShopNo, reason: reason ?? "HTTP_ENVELOPE_MISMATCH" };
   if (envelope.status === "ok" && code === "SHOP_FOUND") {
     if (envelope.data?.shopNo !== requestedShopNo) return { outcome: "ERROR", shopNo: requestedShopNo, reason: "SHOP_NO_MISMATCH" };
     const datasetId = typeof envelope.data?.datasetId === "number" ? envelope.data.datasetId : undefined;
@@ -54,18 +57,19 @@ export async function lookupShop(shopNo: string, deps: ShopLookupDeps = {}): Pro
   const timeoutMs = deps.timeoutMs ?? SHOP_LOOKUP_TIMEOUT_MS;
   const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
   let body: unknown;
+  let status = 0;
   try {
     const response = await doFetch(`/api/multi-shop/shops/${encodeURIComponent(shopNo)}`, {
       headers: { accept: "application/json" },
       signal: controller?.signal,
     });
     body = await response.json();            // JSON читается ДО любой проверки статуса: not_available сохраняется
-    void response.status;                    // статус не подменяет разбор envelope
+    status = response.status;                    // статус не подменяет разбор envelope
   } catch (error) {
     void error;                              // внутренние сообщения и токены наружу не отдаются
     return { outcome: "ERROR", shopNo, reason: "NETWORK_OR_PARSE_ERROR" };
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
-  return interpretShopLookup(body, shopNo);
+  return interpretShopLookup(body, shopNo, status);
 }

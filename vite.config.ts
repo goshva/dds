@@ -17,6 +17,7 @@ export default defineConfig({
     proxy: {
       "/api/health": { target: "http://127.0.0.1:8787", changeOrigin: false },
       "/api/v1": { target: "http://127.0.0.1:8787", changeOrigin: false },
+        "/api/multi-shop": { target: "http://127.0.0.1:8787", changeOrigin: false },
     },
   },
   build: {
