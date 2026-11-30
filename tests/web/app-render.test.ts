@@ -5,6 +5,7 @@ import { forecastNotImplemented, renderApp, resolvePage } from "../../src/web/ap
 import { clickActionFor } from "../../src/web/app-events";
 import { toErrorResult } from "../../src/web/app-result";
 import { DEFAULT_PAGE, parseHash, type PageKey } from "../../src/web/routing";
+import { confirmedShopState } from "./helpers/shop-state";
 
 describe("FINAL-3.3.2.1: dispatch существующих страниц", () => {
   test("каждый существующий маршрут выбирает свою страницу", () => {
@@ -105,9 +106,10 @@ describe("FINAL-3.3.2.2: маршрут Forecast загружает два не�
         return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: "not_available", data: null, meta: { generatedAt: "2026-06-02T00:00:00.000Z", source: "shadow_jsonl", readOnly: true, reason: "NONE" } }) } as Response);
       }) as unknown as typeof fetch;
       const root = { innerHTML: "" } as unknown as HTMLElement;
+      const shopState = await confirmedShopState("7745");
       for (const [hash, mode, horizon] of [["#forecast/replay/1", "replay", "1"], ["#forecast/replay/3", "replay", "3"], ["#forecast/shadow/1", "shadow", "1"], ["#forecast/shadow/3", "shadow", "3"]] as const) {
         urls.length = 0;
-        await renderApp(root, hash);
+        await renderApp(root, hash, undefined, shopState);
         expect(urls.filter((url) => url.includes("/api/v1/forecasts")), hash).toHaveLength(1);
         expect(urls.filter((url) => url.includes("/api/v1/shadow/reconciliations")), hash).toHaveLength(1);
         const forecasts = urls.find((url) => url.includes("/api/v1/forecasts")) ?? "";
@@ -128,8 +130,9 @@ describe("FINAL-3.3.2.2: маршрут Forecast загружает два не�
     try {
       globalThis.fetch = (() => { calls++; return Promise.reject(new Error("network must not be used")); }) as unknown as typeof fetch;
       const root = { innerHTML: "" } as unknown as HTMLElement;
+      const shopState = await confirmedShopState("7745");
       for (const hash of ["#forecast/replay", "#forecast/unknown/1", "#forecast/replay/2", "#forecast/replay/1/extra", "#forecast//1"]) {
-        await renderApp(root, hash);
+        await renderApp(root, hash, undefined, shopState);
         expect(calls, hash).toBe(0);
         expect(root.innerHTML, hash).toContain("Страница прогнозирования ещё не реализована");
         expect(root.innerHTML, hash).toContain("NOT_IMPLEMENTED");

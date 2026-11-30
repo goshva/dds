@@ -3,6 +3,10 @@ import { describe, expect, test } from "bun:test";
 
 import { renderApp, rerenderHistoryFromCache } from "../../src/web/app-render";
 import type { ApiResult } from "../../src/web/api/client";
+import { confirmedShopState } from "./helpers/shop-state";
+
+// FE-4.4.3.2: legacy-аналитика доступна только подтверждённому 7745.
+const shopState = await confirmedShopState("7745");
 
 const META = { generatedAt: "2026-06-02T00:00:00.000Z", source: "shadow_jsonl", readOnly: true } as const;
 const ok = <T>(data: T): ApiResult<T> => ({ status: "ok", data, meta: { ...META } });
@@ -46,7 +50,7 @@ function harness(options: { overviewStatus?: "ok" | "error" | "not_available"; p
     if (path.includes("/shadow/forecasts")) return Promise.resolve(notAvailable("SHADOW_STORE_EMPTY"));
     return Promise.resolve(history(options.points ?? 120));
   }) as never;
-  return { urls, root, render: (hash: string) => renderApp(root as unknown as HTMLElement, hash, get) };
+  return { urls, root, render: (hash: string) => renderApp(root as unknown as HTMLElement, hash, get, shopState) };
 }
 
 describe("UI-2.3.2 B4: статус источника (overview) сохраняется при пагинации", () => {

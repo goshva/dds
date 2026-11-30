@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { renderApp } from "../../src/web/app-render";
+import { confirmedShopState } from "./helpers/shop-state";
 import { forecastPage, loadForecastPage } from "../../src/web/pages/forecast";
 import { forecastValueText, snapshotsBlock, snapshotsCard, type ForecastsListView } from "../../src/web/pages/forecast-snapshots";
 import { reconciliationValueText, reconciliationsBlock, reconciliationsCard, type ReconciliationsView } from "../../src/web/pages/forecast-reconciliations";
@@ -157,7 +158,8 @@ describe("ROUTING-FORECAST-ENTRY: вход через Sidebar", () => {
       globalThis.fetch = ((input: RequestInfo | URL) => { urls.push(String(input)); return okEmpty(); }) as unknown as typeof fetch;
       (globalThis as { window?: unknown }).window = { location: { hash, replace: (value: string) => replaced.push(value) } };
       const root = { innerHTML: "" } as unknown as HTMLElement;
-      await renderApp(root, hash);
+      // FE-4.4.3.2: legacy-аналитика Forecast доступна только подтверждённому 7745.
+      await renderApp(root, hash, undefined, await confirmedShopState("7745"));
       return { urls, replaced, html: root.innerHTML };
     } finally {
       globalThis.fetch = originalFetch;
