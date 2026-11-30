@@ -1,6 +1,6 @@
 # PATCH D — Lookup API (Stage 2.3): отчёт
 
-**Дата:** 2026-11-30 · **Branch:** `feature/multi-shop-2-extraction` · **Статус:** `PATCH D = READY FOR OWNER ACCEPTANCE` (при PASS полного прогона — см. §I)
+**Дата:** 2026-11-30 · **Branch:** `feature/multi-shop-2-extraction` · **Статус:** `PATCH D = IMPLEMENTED, OWNER ACCEPTANCE PENDING` (полный прогон проекта — FAIL, см. §I.1)
 
 ---
 
@@ -141,7 +141,19 @@ GET /api/multi-shop/shops/:shopNo
 
 ### I.1. Полный прогон проекта
 
-Полный `bun test` запускается отдельной командой этого финального шага; результат (PASS/FAIL/SKIP и перечень падений, если есть) фиксируется в итоговом сообщении агента. Профильная регрессия из 9 наборов **не является** полным прогоном проекта — это различие сохраняется.
+Фактические результаты полного прогона проекта:
+
+| Прогон | Exit | PASS | FAIL | SKIP |
+|---|---:|---:|---:|---:|
+| `bun test` (до D.7) | **1** | 987 | **5** | 4 |
+| `bun test` (после D.7) | **1** | 988 | **4** | 4 |
+
+Падения **не** относятся к тестам Multi-Shop / Lookup: в выводе присутствуют `SQLiteError: datatype mismatch` в `jobs-schema.ts:76 (migrate)` ← `jobs-store.ts:41` ← `createMultiShopApi` (`index.ts:22`) ← `createApp` (`app.ts:71/88`), ранее — известная нестабильность `catalog.sqlite is never written > readonly quick_check and counts match backup` (`src/phase1-4/tests/sqlite-readonly.test.ts:16`, таймаут 5000 мс под параллельной нагрузкой, ~19.9 с), а также `[ERROR] chart 20209 … HTTP 401 Not authorized`. Точные имена всех упавших тестов из сохранённого вывода извлечь не удалось — они не додумываются. Профильная регрессия из 9 наборов **не является** полным прогоном проекта; это различие сохраняется.
+
+```
+LOOKUP / MULTI-SHOP PROFILE = PASS (shop-lookup 9/9, multi-shop-lookup 8/8, tsc 0, diff --check 0)
+FULL PROJECT REGRESSION    = FAIL (exit 1)
+```
 
 ## J. Итог
 

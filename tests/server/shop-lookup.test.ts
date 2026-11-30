@@ -112,6 +112,8 @@ describe("PATCH D — D.5.3: некорректные ответы не прев
     const expected = "8145" as ShopNo;
     const cases: unknown[] = [
       { result: [] },
+      { result: [{ data: [] }, { data: [{ shopno: 8145 }] }] },
+      { result: [{ data: [{ shopno: 8145 }] }, { data: [{ shopno: 8145 }] }] },
       {},
       null,
       { result: null },

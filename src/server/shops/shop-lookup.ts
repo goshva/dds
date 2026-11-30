@@ -18,7 +18,9 @@ export interface ShopLookupService {
 /** Читает ответ Chart Data API строго: 2xx недостаточно, проверяется структура и значение магазина. */
 export function interpretLookupResponse(body: unknown, profile: SourceProfile, expectedShopNo: ShopNo): ShopLookupCode {
   const raw = body as { result?: Array<{ data?: unknown; errors?: unknown }> } | null | undefined;
-  const result = Array.isArray(raw?.result) ? raw!.result![0] : undefined;
+  const results = raw?.result;
+  if (!Array.isArray(results) || results.length !== 1) return "SOURCE_UNAVAILABLE"; // ровно один result: иначе интерпретация неоднозначна
+  const result = results[0];
   if (!result) return "SOURCE_UNAVAILABLE";
   if (result.errors !== undefined) return "SOURCE_UNAVAILABLE"; // любые errors (в т.ч. некорректного типа) — недостоверный источник
   if (!Array.isArray(result.data)) return "SOURCE_UNAVAILABLE";
