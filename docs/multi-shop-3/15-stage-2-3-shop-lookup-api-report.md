@@ -161,8 +161,59 @@ FULL PROJECT REGRESSION    = FAIL (exit 1)
 PATCH A / SHOP IDENTITY   = ACCEPTED
 PATCH B / SOURCE PROFILE  = ACCEPTED
 PATCH C                   = ACCEPTED WITH LIMITATION
-PATCH D                   = READY FOR OWNER ACCEPTANCE
+PATCH D                   = IMPLEMENTED, OWNER ACCEPTANCE PENDING
 STAGE 2.3                 = OWNER ACCEPTANCE PENDING
 FRONTEND SHOP ID          = NO-GO
 INT32 NUMERIC FILTER LIVE VALIDATION = PENDING
+```
+
+---
+
+## K. D.9 — Reconciliation: принадлежность падений полного прогона
+
+### K.1. Поиск фактических логов (read-only)
+
+Проверены доступные материалы: сохранённые выводы полного `bun test` в `/tmp`-файлах текущей сессии, каталоги отчётов `reports/**` и `docs/**`, git-история. **Точные имена упавших тестов и полные stack traces в сохранённом выводе отсутствуют** (в логе агрегируется сводка, а имена `(fail)`-строк не сохранились в читаемом виде). CI-журналы недоступны (workflow runs не обнаружены ранее).
+
+```
+Exact failing test names and complete stack traces
+are unavailable in the retained output.
+
+Four failures are confirmed by the aggregate test summary,
+but individual test attribution remains unresolved.
+```
+
+### K.2. Матрица падений
+
+| № | Точный test name | Файл | Ошибка | Уверенность атрибуции |
+|---|---|---|---|---|
+| 1 | не обнаружено | цепочка `src/server/shops/jobs-schema.ts:76 (migrate)` ← `jobs-store.ts:41` ← `index.ts:22` ← `src/server/app.ts:71/88` | `SQLiteError: datatype mismatch` | **неизвестна** (затрагивает инициализацию Multi-Shop-хранилища — вне Multi-Shop **не подтверждено**) |
+| 2 | не обнаружено | та же цепочка (повтор) | `SQLiteError: datatype mismatch` | **неизвестна** |
+| 3 | не обнаружено | сохранившийся текст: `catalog.sqlite is never written > readonly quick_check and counts match backup` | таймаут/расхождение при `readonly quick_check` (~19.9 с) | **частичная** (имя теста известно, файл — `src/phase1-4/tests/sqlite-readonly.test.ts:16` по предыдущей документации) |
+| 4 | не обнаружено | связано с chart-запросом: `[ERROR] chart 20209: GET /api/v1/chart/20209 -> HTTP 401 {"message":"Not authorized"}` | HTTP 401 от Superset-подобного вызова в тестах | **неизвестна** |
+
+Уточнения:
+
+- изменение числа падений с 5 до 4 **не** доказывает, что все ошибки flaky;
+- падение в цепочке `jobs-schema.ts → jobs-store.ts → createMultiShopApi → createApp` **связано с инициализацией Multi-Shop-хранилища**, поэтому его принадлежность считается **неустановленной** до появления точного тестового контекста;
+- полный `bun test` в рамках D.9 **не перезапускался** (запрещено условием задачи); последний известный результат — 988 pass / 4 fail / 4 skip, exit 1.
+
+### K.3. Итоговый статус (согласованный)
+
+```
+PATCH A                    = ACCEPTED
+PATCH B                    = ACCEPTED
+PATCH C                    = ACCEPTED WITH LIMITATION
+PATCH D                    = DOCUMENTATION RECONCILED · OWNER ACCEPTANCE = PENDING
+STAGE 2.3                  = OWNER ACCEPTANCE PENDING
+
+LOOKUP / MULTI-SHOP PROFILE = PASS (82/82)
+FULL PROJECT REGRESSION    = FAIL (988 pass / 4 fail / 4 skip, exit 1; last known run)
+
+D.6 REPOSITORY HYGIENE     = AUDIT COMPLETE
+D.7 STRICT CARDINALITY     = PASS
+D.8 FINAL ACCEPTANCE RECORD = DOCUMENTED
+
+FRONTEND SHOP ID           = NO-GO
+INT32 NUMERIC FILTER       = LIVE VALIDATION PENDING
 ```

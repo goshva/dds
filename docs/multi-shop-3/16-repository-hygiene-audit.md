@@ -99,3 +99,29 @@ Watcher по-прежнему запускает `autocommit.sh` после пе
 ## 6. Ограничения аудита
 
 Аудит read-only; полный вывод `bun test` см. в отчёте PATCH D (§I.1). Прогон полного набора тестов после D.7 дал **988 pass / 4 fail / 4 skip, exit 1**; `SQLiteError: datatype mismatch` возникает в `jobs-schema.ts:76 (migrate)` ← `jobs-store.ts:41` ← `createMultiShopApi` (`index.ts:22`) ← `createApp` (`app.ts:71/88`), а также зафиксирована ошибка `[ERROR] chart 20209 … HTTP 401 Not authorized`. Точные имена упавших тестов из сохранённого вывода извлечь не удалось — **не додумываются**. Файлы Phase 1 / Forecasting не изменялись.
+
+---
+
+## 7. Update after D.7/D.8 — commit `560cc7e`
+
+**Дата обновления:** 2026-11-30 · **Commit:** `560cc7e017486e2f91b4bd4ee2b7c0e99302d8ce` (родитель — `f8d69d0d95c3aa5decdd4d868a22411ea5cf2a88`)
+
+| Факт | Значение |
+|---|---|
+| Исходный аудит (§1–§6) | выполнен на HEAD `f8d69d0`; **не переписывается** |
+| Актуальный HEAD на момент обновления | `560cc7e` |
+| Что добавлено в `560cc7e` | strict result cardinality в `shop-lookup.ts`, тесты нескольких `result` в `shop-lookup.test.ts`, корректировки отчёта PATCH D, отчёт `16-repository-hygiene-audit.md` |
+| Изменялись ли в `560cc7e` автоскрипты | **нет** (`autocommit.sh`, `watch-autocommit.sh` в этом commit не менялись) |
+| Повторялись ли в `560cc7e` посторонние файлы | **нет** |
+| Посторонние файлы | **продолжают присутствовать** в репозитории; не удалялись, не переименовывались, не перемещались |
+| Процесс, запустивший автокоммиты | **не установлен**: `Automated commits are confirmed by Git history. The exact process that triggered each commit is not established.` |
+
+### 7.1. История автоматической публикации (согласование с D.8)
+
+1. **Ручные Git-операции агента** (add/commit/push/reset/checkout/clean) по отчётам **не выполнялись**.
+2. **Фактически в GitHub опубликованы два automated commits**: `f8d69d0` («Automated commit: 2026-11-30 10:28:23») и `560cc7e`. Это подтверждено историей Git, и наличие публикаций не отрицается.
+3. В `autocommit.sh` сохраняется `git add .` (плюс `git commit -m "$COMMIT_MSG"` и `git push` через `push_with_retry`, 3 попытки / 10 с).
+4. `watch-autocommit.sh` продолжает запускать `autocommit.sh` после периода отсутствия изменений и теперь сообщает код возврата (`RC=$?`).
+5. **Риск:** при сохранении `git add .` посторонние и мусорные файлы могут снова попасть в следующие automated commits (прецедент — файл со справкой `less` в `f8d69d0`).
+
+Скрипты **не изменялись**, watcher **не останавливался**, очистка **не выполнялась** — всё это требует отдельного разрешения владельца.
