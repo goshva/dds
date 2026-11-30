@@ -141,6 +141,7 @@ export async function renderApp(root: HTMLElement, hash: string, get: typeof api
       mode: forecastMode,
       horizon: forecastHorizon,
       commit: (content) => commit(view(content, null, "NOT_AVAILABLE", page)),
+      get,
     });
     return;
   }

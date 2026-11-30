@@ -16,7 +16,27 @@ export class ApiClientError extends Error {
   }
 }
 
+/**
+ * FE-4.5: намеренная отмена запроса вызывающим кодом (новый рендер/навигация).
+ * Это control flow устаревшего рендера, а не ошибка источника: отличается по типу от TIMEOUT,
+ * NETWORK_ERROR и HTTP-ошибок, поэтому распознаётся без анализа текста сообщения.
+ */
+export class ApiRequestAbortedError extends Error {
+  constructor(message = "Запрос отменён") {
+    super(message);
+    this.name = "ApiRequestAbortedError";
+  }
+}
+
+/** Распознавание намеренной отмены строго по типу ошибки. */
+export function isRequestAborted(error: unknown): error is ApiRequestAbortedError {
+  return error instanceof ApiRequestAbortedError;
+}
+
 export interface ClientOptions { baseUrl?: string; timeoutMs?: number }
+
+/** Необязательные параметры запроса: внешний сигнал отмены от текущего рендера. */
+export interface RequestOptions { signal?: AbortSignal }
 
 export class ApiClient {
   private readonly baseUrl: string;
@@ -26,13 +46,24 @@ export class ApiClient {
     this.timeoutMs = options.timeoutMs ?? 8000;
   }
 
-  async get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<ApiResult<T>> {
+  async get<T>(
+    path: string,
+    params: Record<string, string | number | undefined> = {},
+    options: RequestOptions = {},
+  ): Promise<ApiResult<T>> {
     const search = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== "") search.set(key, String(value));
     }
     const query = search.toString();
+    const external = options.signal;
+    // Отмена до начала запроса: fetch не запускается, таймер и слушатели не создаются.
+    if (external?.aborted) throw new ApiRequestAbortedError();
+
     const controller = new AbortController();
+    let abortedByCaller = false;
+    const onAbort = (): void => { abortedByCaller = true; controller.abort(); };
+    external?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const response = await fetch(`${this.baseUrl}${path}${query ? `?${query}` : ""}`, { signal: controller.signal, headers: { Accept: "application/json" } });
@@ -49,11 +80,14 @@ export class ApiClient {
       if (!validated) throw new ApiClientError("INVALID_RESPONSE", "Неожиданный формат ответа");
       return validated;
     } catch (error) {
-      if (error instanceof ApiClientError) throw error;
+      if (error instanceof ApiClientError || error instanceof ApiRequestAbortedError) throw error;
+      // Намеренная отмена отличается от внутреннего timeout: TIMEOUT остаётся за таймером 8000 мс.
+      if (abortedByCaller) throw new ApiRequestAbortedError();
       if ((error as Error).name === "AbortError") throw new ApiClientError("TIMEOUT", "Превышено время ожидания ответа");
       throw new ApiClientError("NETWORK_ERROR", "Не удалось связаться с API");
     } finally {
       clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
     }
   }
 }

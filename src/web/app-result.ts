@@ -1,6 +1,6 @@
 /** FINAL-3.3.2.1-HARDENING: безопасное преобразование результата API в состояние экрана. */
 import { emptyState, errorState, type TrustedHtml } from "./components";
-import type { ApiResult } from "./api/client";
+import { isRequestAborted, type ApiResult } from "./api/client";
 
 const MAX_MESSAGE = 200;
 
@@ -25,11 +25,16 @@ export function toErrorResult(error: unknown): ApiResult<never> {
   };
 }
 
-/** Ожидает запрос, превращая любое исключение в error-результат. Успешный ApiResult не изменяется. */
+/**
+ * Ожидает запрос, превращая обычное исключение в error-результат. Успешный `ApiResult` не изменяется.
+ * FE-4.5: намеренная отмена (`ApiRequestAbortedError`) — control flow устаревшего рендера, а не
+ * ошибка источника, поэтому она пробрасывается вызывающему коду без преобразования в UI-ошибку.
+ */
 export async function loadResult<T>(promise: Promise<ApiResult<T>>): Promise<ApiResult<T>> {
   try {
     return await promise;
   } catch (error) {
+    if (isRequestAborted(error)) throw error;
     return toErrorResult(error) as ApiResult<T>;
   }
 }

@@ -16,6 +16,9 @@ interface ReconciliationsResponse { mode: string; total: number; unknownSnapshot
 const SNAPSHOTS_LIMIT = 200;
 const RECONCILIATIONS_LIMIT = 60;
 
+/** FE-4.5: резервный доступ к API, когда render-bound `get` не передан (совместимость вызовов). */
+const defaultGet = api.get.bind(api);
+
 export interface ForecastPageInput {
   mode: ForecastMode;
   horizon: ForecastHorizon;
@@ -73,8 +76,10 @@ export async function loadForecastPage(params: {
   mode: ForecastMode;
   horizon: ForecastHorizon;
   commit: (content: TrustedHtml) => void;
+  /** FE-4.5: render-bound get с сигналом отмены текущего рендера; без него — прямой api.get. */
+  get?: typeof api.get;
 }): Promise<void> {
-  const { mode, horizon, commit } = params;
+  const { mode, horizon, commit, get = defaultGet } = params;
   const base: ForecastPageInput = { mode, horizon, snapshots: null, reconciliations: null, generatedAt: null };
   commit(forecastPage(base));
 
@@ -85,14 +90,14 @@ export async function loadForecastPage(params: {
   const render = (): void => commit(forecastPage({ mode, horizon, snapshots, reconciliations, generatedAt }));
 
   // Блок 1: снапшоты.
-  const snapshotsTask = loadResult(api.get<ForecastsListView>("/api/v1/forecasts", { mode, horizon, limit: SNAPSHOTS_LIMIT })).then((result) => {
+  const snapshotsTask = loadResult(get<ForecastsListView>("/api/v1/forecasts", { mode, horizon, limit: SNAPSHOTS_LIMIT })).then((result) => {
     snapshots = result;
     if (result.status === "ok" || result.status === "not_available") generatedAt = result.meta.generatedAt;
     render();
   });
 
   // Блок 2: сверки — отдельный запрос, независимое состояние.
-  const reconciliationsTask = loadResult(api.get<ReconciliationsResponse>("/api/v1/shadow/reconciliations", { mode, horizon, limit: RECONCILIATIONS_LIMIT })).then((result) => {
+  const reconciliationsTask = loadResult(get<ReconciliationsResponse>("/api/v1/shadow/reconciliations", { mode, horizon, limit: RECONCILIATIONS_LIMIT })).then((result) => {
     reconciliations = result.status === "ok"
       ? { status: "ok", data: { ...result.data, source: result.meta.source ?? null, note: result.meta.note ?? null }, meta: result.meta }
       : result;

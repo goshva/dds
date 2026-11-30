@@ -8,7 +8,7 @@
  * FE-4.4.4.1 (fail-closed): после успешного Lookup старый экран закрывается немедленно,
  * не дожидаясь hashchange; парное событие для того же URL подавляется одноразово.
  */
-import { api } from "./api/client";
+import { api, isRequestAborted } from "./api/client";
 import type { AppShopState, AppShopStateSnapshot } from "./app-shop-state";
 import { handleAppClick, renderApp } from "./app-render";
 import { isMenuTarget, resolveClickAction, resolveShopCheck, shopInputValue } from "./app-events";
@@ -52,13 +52,31 @@ export function createAppBootstrap(shopState: AppShopState, env: AppEnv): AppBoo
   let selfAppliedHash: string | null = null;
   let lastRenderedHash: string | null = null;
   let lastRenderedShopNo: string | null = null;
+  /** FE-4.5: контроллер запросов текущего рендера. Новый рендер отменяет предыдущий. */
+  let activeRenderController: AbortController | null = null;
 
   const render = async (): Promise<void> => {
     const hash = env.hash();
     shopState.syncFromHash(hash);                 // URL → состояние строго до рендера
     lastRenderedHash = hash;
     lastRenderedShopNo = shopState.getState().selectedShopNo;
-    await doRender(env.root, hash, apiGet, shopState);
+
+    // Запросы предыдущего рендера становятся неактуальными и отменяются на уровне клиента.
+    activeRenderController?.abort();
+    const controller = new AbortController();
+    activeRenderController = controller;
+    const scopedGet: typeof api.get = (path, params, options) =>
+      apiGet(path, params, { ...options, signal: controller.signal });
+
+    try {
+      await doRender(env.root, hash, scopedGet, shopState);
+    } catch (error) {
+      // Ожидаемая отмена устаревшего рендера — control flow, а не ошибка интерфейса.
+      if (!isRequestAborted(error)) throw error;
+    } finally {
+      // Старый finally не должен обнулять ссылку на более новый активный controller.
+      if (activeRenderController === controller) activeRenderController = null;
+    }
   };
 
   /**
