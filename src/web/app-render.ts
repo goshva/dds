@@ -65,6 +65,15 @@ function currentBlockingShell(page: PageKey): TrustedHtml {
   return blockingShell(isolationDecision(snapshot?.selectedShopNo ?? null), snapshot, page);
 }
 
+/** Повторная проверка после асинхронной паузы: смена магазина или устаревшее поколение запрещают загрузку. */
+function blockedAfterAwait(root: HTMLElement, generation: number, page: PageKey): boolean {
+  if (generation !== renderRequestSeq) return true;
+  if (allowsLegacyAnalytics(confirmedShopNo())) return false;
+  clearHistoryCache();
+  if (generation === renderRequestSeq) root.innerHTML = currentBlockingShell(page);
+  return true;
+}
+
 /** Запись кэша истории: смена диапазона сбрасывает пагинацию, возвращается актуальный индекс. */
 function saveHistoryCache(entry: HistoryCacheEntry): number {
   const stateKey = `${entry.range}|${entry.from}|${entry.to}`;
@@ -97,13 +106,8 @@ export async function renderApp(root: HTMLElement, hash: string, get: typeof api
   const decision = isolationDecision(snapshot?.selectedShopNo ?? null);
 
   const commit = (content: TrustedHtml): void => {
-    if (generation !== renderRequestSeq) return;
     // Поздний ответ старого запроса не может оставить аналитику 7745 под другим магазином.
-    if (!allowsLegacyAnalytics(confirmedShopNo())) {
-      clearHistoryCache();
-      if (generation === renderRequestSeq) root.innerHTML = currentBlockingShell(page);
-      return;
-    }
+    if (blockedAfterAwait(root, generation, page)) return;
     root.innerHTML = content;
   };
 
@@ -144,6 +148,10 @@ export async function renderApp(root: HTMLElement, hash: string, get: typeof api
   commit(view(loadingState({ rows: 6 }), null, "NOT_AVAILABLE", page));
 
   const overview = await loadResult(get<Overview>("/api/v1/overview"));
+
+  // Магазин мог смениться, пока шёл Overview: следующий этап загрузки не стартует.
+  if (blockedAfterAwait(root, generation, page)) return;
+
   const updatedAt = overview.status === "ok" ? overview.meta.generatedAt : null;
   const sourceStatus: SourceStatus = overview.status === "ok" ? "OK" : overview.status === "not_available" ? "NOT_AVAILABLE" : "PARTIAL";
 

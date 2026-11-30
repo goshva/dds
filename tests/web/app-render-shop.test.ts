@@ -162,6 +162,9 @@ describe("FE-4.4.3.2 SRI-09…SRI-12 — смена магазина и кэш �
     await state.check();
     release(overviewResult());
     await run;
+    // До смены магазина успел стартовать только /api/v1/overview: поздний этап загрузки не запускается.
+    expect(urls.filter((url) => url.includes("/api/v1/overview"))).toHaveLength(1);
+    expect(urls.filter((url) => url !== "/api/v1/overview")).toHaveLength(0);
     expect(b.root.innerHTML).toContain("READ_MODEL_NOT_READY");
     expect(b.root.innerHTML).not.toContain("Таблица истории");
     expect(b.root.innerHTML).not.toContain("Магазин 7745");

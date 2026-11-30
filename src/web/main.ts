@@ -1,24 +1,21 @@
 /**
- * FINAL-3.3.2.1: точка входа DSS.
+ * FE-4.4.4: точка входа DSS.
  *
- * Здесь только DOM-контекст, первичный запуск и подписки на события.
- * Выбор и рендеринг страниц — в `app-render.ts`; маршрутизация — в `routing.ts`.
+ * Единственный AppShopState создаётся здесь и живёт весь жизненный цикл SPA;
+ * синхронизация hash, события селектора и рендер — в `app-bootstrap.ts`.
+ * Логика разрешения ShopNo, валидации и Lookup не дублируется.
  */
-import { handleAppClick, renderApp } from "./app-render";
+import { createAppShopState } from "./app-shop-state";
+import { startApp } from "./app-bootstrap";
 
-const root = document.getElementById("app")!;
+const root = document.getElementById("app");
 
-function render(): void {
-  void renderApp(root, window.location.hash);
+if (root) {
+  // storage/URL передаются функциями: недоступность localStorage обрабатывается внутри AppShopState.
+  const shopState = createAppShopState({
+    hash: window.location.hash,
+    getStorage: () => window.localStorage,
+    applyUrl: (href) => { if (window.location.hash !== href) window.location.hash = href; },
+  });
+  startApp(root, shopState);
 }
-
-document.addEventListener("click", (event) => {
-  handleAppClick(event.target, render);
-});
-
-document.querySelector("[data-ds-menu]")?.addEventListener("click", () => {
-  document.querySelector("[data-ds-sidebar]")?.classList.toggle("is-open");
-});
-
-window.addEventListener("hashchange", render);
-render();
