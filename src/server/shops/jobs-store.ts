@@ -1,6 +1,10 @@
 import { Database } from "bun:sqlite";
 import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from "./jobs-schema";
 import { finalizeJobInDb, markFinalizationFailedInDb, type FailureMarkResult, type FinalizeOutcome } from "./jobs-finalize";
+import { deserializeSnapshot, serializeSnapshot, type JobConfigSnapshot } from "./job-snapshot";
+import { readMetricObservations, saveMetricObservations, verifyMetricObservations, type MetricObservation, type MetricVerifyExpectation, type MetricVerifyResult } from "./metric-observations";
+import type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
+export type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
 export interface NormalizedObservation {
   tsMs: number | null;
   tsIso: string | null;
@@ -11,28 +15,11 @@ export interface JobRecord {
   id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
   status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number;
   pagesCount: number; errorMessage: string | null; createdAt: string;
+  snapshot: JobConfigSnapshot | null; idempotencyKey: string | null; jobKind: string;
 }
-export interface VerifyExpectation {
-  rowsReceived: number;
-  foreignRecords: number;
-  invalidOrRejectedRows: number;
-  normalized: number;
-  uniqueObservations: number;
-  droppedDuplicates: number;
-  written: number;
-  requestedFrom: string | null;
-  requestedTo: string | null;
-  expectedHashes: string[];
-}
-export interface VerifyResult {
-  runId: string; shopNo: string; table: string;
-  rowsReceived: number; foreignRecords: number; invalidOrRejectedRows: number; normalized: number;
-  uniqueObservations: number; droppedDuplicates: number; written: number; stored: number; readBack: number;
-  sqliteForeign: number; sqliteDuplicates: number; sqliteUniqueHashes: number;
-  missingHashes: number; extraHashes: number; expectedHashesCount: number; recomputedMismatches: number;
-  firstTs: string | null; lastTs: string | null; boundsWithinRange: boolean; hashSetMatches: boolean;
-  balanceOk: boolean; countsMatch: boolean;
-  result: "SQLITE_VERIFY_PASS" | "SQLITE_VERIFY_FAIL" | "VERIFICATION_INCOMPLETE";
+export interface CreateJobInput {
+  id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
+  snapshot?: JobConfigSnapshot | null; idempotencyKey?: string | null; jobKind?: string;
 }
 const dayStartMs = (date: string): number => Date.parse(`${date}T00:00:00.000Z`);
 const dayEndMs = (date: string): number => Date.parse(`${date}T23:59:59.999Z`);
@@ -40,18 +27,24 @@ export class JobsStore {
   private readonly db: Database;
   constructor(path: string) { this.db = new Database(path, { create: true }); migrate(this.db); }
   close(): void { this.db.close(); }
-  createJob(input: { id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number }): JobRecord {
+  createJob(input: CreateJobInput): JobRecord {
     const createdAt = new Date().toISOString();
-    this.db.query(`INSERT INTO extraction_jobs (id, shop_no, dataset_id, requested_from, requested_to, page_size, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?)`)
-      .run(input.id, input.shopNo, input.datasetId, input.requestedFrom, input.requestedTo, input.pageSize, createdAt);
+    this.db.query(`INSERT INTO extraction_jobs (id, shop_no, dataset_id, requested_from, requested_to, page_size, status, created_at, snapshot_json, idempotency_key, job_kind) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)`)
+      .run(input.id, input.shopNo, input.datasetId, input.requestedFrom, input.requestedTo, input.pageSize, createdAt, input.snapshot ? serializeSnapshot(input.snapshot) : null, input.idempotencyKey ?? null, input.jobKind ?? "legacy_columns");
     return this.getJob(input.id)!;
   }
   getJob(id: string): JobRecord | null {
     const row = this.db.query(`SELECT * FROM extraction_jobs WHERE id = ?`).get(id) as Record<string, unknown> | null;
     return row ? mapJob(row) : null;
   }
+  /** Поиск существующего задания по ключу идемпотентности: контракт повторного запуска. */
+  findByIdempotencyKey(key: string): JobRecord | null {
+    if (!key) return null;
+    const row = this.db.query(`SELECT * FROM extraction_jobs WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1`).get(key) as Record<string, unknown> | null;
+    return row ? mapJob(row) : null;
+  }
   /** Атомарное создание: в одной транзакции проверяются все активные задания (без LIMIT) и вставляется новое. */
-  createJobExclusive(input: { id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number }): { created: boolean; activeJobId: string | null } {
+  createJobExclusive(input: CreateJobInput): { created: boolean; activeJobId: string | null } {
     const active = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
     const placeholders = active.map(() => "?").join(", ");
     let created = false;
@@ -74,7 +67,7 @@ export class JobsStore {
     if (result.status === "FAILED_MARKED") { try { this.appendEvent(runId, "ERROR", `FINALIZATION FAILED: ${code}`); } catch { /* журнал недоступен */ } }
     return result;
   }
-    listJobs(limit = 50): JobRecord[] {
+  listJobs(limit = 50): JobRecord[] {
     return (this.db.query(`SELECT * FROM extraction_jobs ORDER BY created_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>).map(mapJob);
   }
   updateJob(id: string, patch: Partial<{ status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number; pagesCount: number; errorMessage: string | null }>): void {
@@ -173,6 +166,16 @@ export class JobsStore {
   readObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
     return this.db.query(`SELECT ts_iso, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered FROM shop_observations WHERE run_id = ? ORDER BY ts_ms ASC LIMIT ?`).all(runId, limit) as Array<Record<string, unknown>>;
   }
+  /** Stage 2B.2: дневные наблюдения Saved Metric (отдельная таблица, legacy-контур не затрагивается). */
+  saveMetricObservations(runId: string, shopNo: string, observations: readonly MetricObservation[]): number {
+    return saveMetricObservations(this.db, runId, shopNo, observations);
+  }
+  verifyMetricObservations(runId: string, shopNo: string, expected: MetricVerifyExpectation | null): MetricVerifyResult {
+    return verifyMetricObservations(this.db, runId, shopNo, expected);
+  }
+  readMetricObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
+    return readMetricObservations(this.db, runId, limit);
+  }
 }
 function mapJob(row: Record<string, unknown>): JobRecord {
   return {
@@ -182,5 +185,8 @@ function mapJob(row: Record<string, unknown>): JobRecord {
     startedAt: row.started_at === null ? null : String(row.started_at), finishedAt: row.finished_at === null ? null : String(row.finished_at),
     rowsReceived: Number(row.rows_received), observationsCount: Number(row.observations_count), pagesCount: Number(row.pages_count),
     errorMessage: row.error_message === null ? null : String(row.error_message), createdAt: String(row.created_at),
+    snapshot: deserializeSnapshot(row.snapshot_json === null || row.snapshot_json === undefined ? null : String(row.snapshot_json)),
+    idempotencyKey: row.idempotency_key === null || row.idempotency_key === undefined ? null : String(row.idempotency_key),
+    jobKind: row.job_kind === null || row.job_kind === undefined ? "legacy_columns" : String(row.job_kind),
   };
 }

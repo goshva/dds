@@ -3,7 +3,13 @@ import { normalizeObservation, observationHash } from "./jobs-schema";
 import { createRetryContext, type RetryContext, type RetryEvent } from "./retry-context";
 import { createFinalizer } from "./jobs-runner-finalize";
 import { FinalizationError } from "./jobs-finalize";
-export interface PreflightInput { shopNo: string; datasetId: number; from: string | null; to: string | null }
+import type { TimeGrain } from "./metric-profile";
+import type { MetricObservation } from "./metric-observations";
+import { runMetricStages } from "./jobs-runner-metric";
+export interface PreflightInput {
+  shopNo: string; datasetId: number; from: string | null; to: string | null;
+  sourceProfileId?: string; metricProfileIds?: string[]; timeField?: string; timeGrain?: TimeGrain; configVersion?: string; idempotencyKey?: string;
+}
 export interface PreflightReport {
   shopNo: string;
   datasetId: number;
@@ -32,6 +38,8 @@ export interface FetchResult {
   loginRetries?: number;
   metadataRetries?: number;
   fetchRetries?: number;
+  /** Stage 2B.2: дневные наблюдения Saved Metric (колоночный контур оставляет observations). */
+  metricObservations?: MetricObservation[];
 }
 export type { RetryEvent } from "./retry-context";
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */
@@ -100,7 +108,12 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
     const context = createRetryContext(jobId, (event) => store.appendEvent(jobId, "WARN", `RETRY ${event.stage} attempt=${event.attempt}${event.status === undefined ? "" : ` status=${event.status}`}`));
     const state = { finalized: false };
     const finalize = createFinalizer({ store, jobId, counters: context.counters, errors: finalizationErrors, state });
-    const input: PreflightInput = { shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo };
+    const snapshot = job.snapshot;
+    const input: PreflightInput = {
+      shopNo: job.shopNo, datasetId: job.datasetId, from: job.requestedFrom, to: job.requestedTo,
+      sourceProfileId: snapshot?.sourceProfileId, metricProfileIds: snapshot?.metricProfileIds, timeField: snapshot?.timeField,
+      timeGrain: snapshot?.timeGrain, configVersion: snapshot?.configVersion, idempotencyKey: snapshot?.idempotencyKey,
+    };
     if (["SUCCESS", "PARTIAL", "NO_DATA", "FAILED", "CANCELLED", "INTERRUPTED"].includes(job.status)) { store.appendEvent(jobId, "INFO", `TASK SKIPPED: уже терминально (${job.status})`); return; }
     if (isCancelled(jobId)) { store.appendEvent(jobId, "INFO", "TASK SKIPPED: отменено до начала выполнения"); finalize("CANCELLED", "cancelled before start"); return; }
     try {
@@ -124,8 +137,16 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
       store.updateJob(jobId, { status: "NORMALIZING" });
       store.appendEvent(jobId, fetched.foreignRecords === 0 ? "SUCCESS" : "ERROR", `ISOLATION CHECK: ${fetched.foreignRecords === 0 ? "PASS" : `FAIL (${fetched.foreignRecords})`}`);
       if (fetched.foreignRecords > 0) { finalize("FAILED", "MIXED_DATA"); return; }
-      store.appendEvent(jobId, "INFO", `NORMALIZED: ${fetched.observations.length}; дублей отброшено: ${fetched.droppedDuplicates}; меток invalid/missing: ${fetched.invalidTimestamps}/${fetched.missingTimestamps}`);
+      const observationsCount = fetched.metricObservations?.length ?? fetched.observations.length;
+      store.appendEvent(jobId, "INFO", `NORMALIZED: ${observationsCount}; дублей отброшено: ${fetched.droppedDuplicates}; меток invalid/missing: ${fetched.invalidTimestamps}/${fetched.missingTimestamps}`);
       assertActive(jobId, "NORMALIZING");
+      if (fetched.metricObservations) {
+        // Stage 2B.2: дневные значения Saved Metric сохраняются без повторной агрегации (canonicalOperation = NONE).
+        const outcome = runMetricStages({ store, jobId, shopNo: job.shopNo, fetched, requestedFrom: job.requestedFrom, requestedTo: job.requestedTo });
+        finalize(outcome.status);
+        store.appendEvent(jobId, outcome.status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${outcome.status} (metric verify=${outcome.verifyResult})`);
+        return;
+      }
       store.updateJob(jobId, { status: "SAVING" });
       store.appendEvent(jobId, "INFO", "SQLITE SAVE: STARTED");
       const inserted = store.saveObservations(jobId, job.shopNo, fetched.observations);

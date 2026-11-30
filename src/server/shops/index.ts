@@ -1,7 +1,8 @@
 import type { Hono } from "hono";
 import { JobsStore } from "./jobs-store";
-import { createRunner, type SourceAdapter } from "./jobs-runner";
-import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
+import { createRunner, type PreflightInput, type SourceAdapter } from "./jobs-runner";
+import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT, type AdapterOptions } from "./superset-adapter";
+import { createSavedMetricAdapter } from "./saved-metric-adapter";
 import { multiShopRoutes } from "./extraction-api";
 import { createShopLookupService } from "./shop-lookup";
 
@@ -17,11 +18,22 @@ export interface MultiShopOptions {
 
 let singleton: JobsStore | null = null;
 
+/** Saved Metric и колоночный контур не смешиваются: выбор пути определяется наличием metricProfileIds. */
+export function createDispatchAdapter(options: AdapterOptions = {}): SourceAdapter {
+  const legacy = createSupersetAdapter(options);
+  const saved = createSavedMetricAdapter(options);
+  const isSaved = (input: PreflightInput): boolean => (input.metricProfileIds?.length ?? 0) > 0;
+  return {
+    preflight: (input, opts) => (isSaved(input) ? saved.preflight(input, opts) : legacy.preflight(input, opts)),
+    fetch: (input, opts) => (isSaved(input) ? saved.fetch(input, opts) : legacy.fetch(input, opts)),
+  };
+}
+
 /** Композиция модуля: хранилище + последовательный исполнитель + маршруты. Восстановление «зависших» заданий — при старте. */
 export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; store: JobsStore } {
   const store = new JobsStore(options.dbPath);
   const interrupted = store.recoverInterrupted();
-  const adapter = options.adapter ?? createSupersetAdapter();
+  const adapter = options.adapter ?? createDispatchAdapter();
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
   return { routes: multiShopRoutes({ store, runner, adapter, lookup: createShopLookupService() }), store };

@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
+import { migrateMetricObservations } from "./metric-observations";
+
 export const SCHEMA_VERSION = "multi-shop-3/v2";
 export const OBSERVATION_METRICS = ["qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"] as const;
 
@@ -25,6 +27,13 @@ export function normalizeObservation(shopNo: string, observation: ObservationInp
 /** Единственный алгоритм идентичности наблюдения — используется и Runner, и SQLite-хранилищем. */
 export function observationHash(runId: string, shopNo: string, observation: ObservationInput): string {
   return createHash("sha256").update(`${runId}|${normalizeObservation(shopNo, observation)}`).digest("hex");
+}
+
+/** Аддитивная колонка: повторный вызов на существующей схеме ничего не меняет. */
+function addColumnIfMissing(db: Database, table: string, column: string, definition: string): void {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (columns.some((entry) => entry.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
 /** Идемпотентные миграции: таблицы создаются через IF NOT EXISTS, версия регистрируется в schema_migrations. */
@@ -67,6 +76,13 @@ export function migrate(db: Database): void {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_observations_ts ON shop_observations(ts_ms)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_shop ON extraction_jobs(shop_no)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_events_run ON extraction_events(run_id)`);
+  // Stage 2B.2: аддитивные поля immutable snapshot и идемпотентности; legacy-строки остаются валидными.
+  addColumnIfMissing(db, "extraction_jobs", "snapshot_json", "TEXT");
+  addColumnIfMissing(db, "extraction_jobs", "idempotency_key", "TEXT");
+  addColumnIfMissing(db, "extraction_jobs", "job_kind", "TEXT NOT NULL DEFAULT 'legacy_columns'");
+  addColumnIfMissing(db, "extraction_jobs", "retry_of_job_id", "TEXT");
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON extraction_jobs(idempotency_key)`);
+  migrateMetricObservations(db);
   // Legacy-совместимость: учитываем не только имя, но и объявленный тип колонки version.
   const columns = db.query("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string; type: string; pk: number }>;
   const names = columns.map((column) => column.name);
