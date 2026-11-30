@@ -67,3 +67,62 @@ SHOP IDENTITY = NOT STARTED · LOOKUP API = NOT STARTED · SOURCE FILTERING = NO
 FRONTEND SHOP ID = NO-GO
 OWNER ACCEPTANCE = PENDING
 ```
+
+---
+
+# ITERATION 3.3 / 3.4 — Adapter mock-тесты и финализация отчёта
+
+**Дата:** 2026-11-30 · **Branch:** `feature/multi-shop-2-extraction` · **Production-коммит (последний проверенный):** `7e4522e5ba30092d947be22bc970ecb14954f4b6`
+**ВАЖНО:** все результаты ниже — **прогоны агента в рабочем дереве**, а не повторный независимый запуск.
+
+## 1. Новый тестовый файл
+
+`tests/server/superset-adapter.test.ts` — **121 строка** (незакоммичен). Использует реальные `createSupersetAdapter()` и `prepareSourceInput()` с mock `HttpTransport`, который фиксирует вызовы `authenticate` / `get` / `post` и тела запросов. Live Superset не использовался.
+
+| ID | Проверка | Результат |
+|---|---|---|
+| A | preflight: фильтр `{ col: "shopno", op: "IN", val: [8145] }`, `typeof val[0] === "number"`, `col` = `profile.shopField`, `authenticate` — первым вызовом | pass |
+| B | fetch: `groupby = ["shopno","date_order"]`, `orderby = [["date_order", true]]`, числовой фильтр, timestamp прочитан по `profile.timeField` (`tsMs === 1795133011853`), `foreignRecords = 0` | pass |
+| C | row-level: строки `8145`, `9108`, `null`, `"abc"` → **`foreignRecords = 3`**, в `observations` только своя строка | pass |
+| C2 | integer-профиль: `"8145"` принят (1 observation), `"08145"` отклонён (`foreignRecords = 1`) — ведущие нули не теряются | pass |
+| D | до HTTP: `dataset 9999 → SOURCE_PROFILE_NOT_FOUND`; `"12"`/`"abc" → INVALID_SHOPNO`; `"08145" → INVALID_SHOPNO_FOR_PROFILE`; **transport calls = 0** | pass |
+| D2 | `prepareSourceInput(" 8145 ")` → канон `"8145"`, `sourceShopNo === 8145` (number), профиль `darkstore-3035` | pass |
+
+## 2. Результаты проверок (прогон агента)
+
+| Проверка | Exit | Результат |
+|---|---:|---|
+| `bunx tsc --noEmit` | 0 | 0 ошибок |
+| `bun test tests/server/superset-adapter.test.ts` | 0 | **6 pass / 0 fail** |
+| Общая регрессия (7 наборов: shop-identity, source-profile, superset-adapter, jobs-hardening, multi-shop-finalization, multi-shop-jobs, jobs-verification) | 0 | **65 pass / 0 fail** |
+| `git diff --check` | 0 | чисто |
+
+## 3. Что переведено на Source Profile (PATCH C, C-1/C-2)
+
+- локальные константы `SHOP_FIELD` / `TIME_FIELD` **удалены** (остатков — 0);
+- `groupby` / `orderby` / чтение timestamp и shopNo — только через `source.profile.*`;
+- row-guard: `matchesShopNo(row[source.profile.shopField], source.shopNo, source.profile.shopFieldType)`; старого сравнения `String(row[...]) !== … && row[...] !== Number(…)` в файле нет;
+- `METRICS` остаётся отдельной константой (в профиль не переносилась);
+- `PreparedSourceInput` + `SourceInputError` (`SOURCE_PROFILE_NOT_FOUND` / `INVALID_SHOPNO` / `INVALID_SHOPNO_FOR_PROFILE`) — ошибки подготовки возникают **до** `authenticate`/HTTP;
+- размер `superset-adapter.ts` — **190 строк** (≤200).
+
+## 4. Ограничения (не скрывать)
+
+1. **Numeric filter `val: [8145]` для Int32-колонки подтверждён только mock-тестами**; live-запрос не выполнялся. Ранее live подтверждался строковый вариант (`val: ["9108"]` → HTTP 200), поэтому числовой вариант требует одной live-проверки по отдельному разрешению владельца.
+2. Live Superset в ITERATION 3.3/3.4 — **0 запросов**; extraction jobs — 0; SQLLab — 0.
+3. Runner MIXED_DATA guard **сохранён** (`jobs-runner.ts:126`, файл не изменялся).
+4. Запрещённые к изменению файлы (`shop-identity.ts`, `source-profile.ts`, `jobs-runner.ts`, `jobs-store.ts`, `extraction-api.ts`, `superset-http.ts`, `.env`, `data/**`, legacy extractor) — **не изменялись**.
+5. `autocommit.sh` не запускался; commit/push/merge/rebase/reset/checkout не выполнялись.
+
+## 5. Статус
+
+```
+PATCH A / SHOP IDENTITY     = DONE
+PATCH B / SOURCE PROFILE    = DONE
+PATCH C-1 / C-2             = IMPLEMENTED
+PATCH C-3                   = TESTED (6/6, по результатам агента)
+PATCH C                     = READY FOR OWNER ACCEPTANCE / NOT ACCEPTED
+PATCH D / LOOKUP API        = NOT STARTED
+STAGE 2.3                   = IMPLEMENTATION IN PROGRESS / NOT ACCEPTED
+FRONTEND SHOP ID            = NO-GO
+```
