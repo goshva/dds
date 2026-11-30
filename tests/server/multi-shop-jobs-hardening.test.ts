@@ -7,6 +7,7 @@ import { observationHash } from "../../src/server/shops/jobs-schema";
 import { CancelledError, createRunner, type SourceAdapter } from "../../src/server/shops/jobs-runner";
 import { multiShopRoutes, isCalendarDate, validateJobInput } from "../../src/server/shops/extraction-api";
 import { SupersetHttpError, parseTimestamp, periodFilters, isRealIsoDateTime } from "../../src/server/shops/superset-adapter";
+import { getProfileByDatasetId } from "../../src/server/shops/source-profile";
 
 const dirs: string[] = [];
 function tempDb(): string { const dir = mkdtempSync(join(tmpdir(), "ms3h-")); dirs.push(dir); return join(dir, "t.sqlite"); }
@@ -66,10 +67,10 @@ describe("MULTI-SHOP-3.1 HTTP-классы и временные метки", ()
   });
 
   test("фильтры периода: обе даты, только начало, только конец, без ограничения", () => {
-    expect(periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: "2026-11-29" })[1]!.val).toBe("2026-11-27 : 2026-11-29");
-    expect(String(periodFilters({ shopNo: "8145", datasetId: 3035, from: "2026-11-27", to: null })[1]!.val)).toContain("2026-11-27 : 2999-12-31");
-    expect(String(periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: "2026-11-29" })[1]!.val)).toContain("1970-01-01 : 2026-11-29");
-    expect(periodFilters({ shopNo: "8145", datasetId: 3035, from: null, to: null }).length).toBe(1);
+    expect(periodFilters({ from: "2026-11-27", to: "2026-11-29" }, getProfileByDatasetId(3035)!, 8145)[1]!.val).toBe("2026-11-27 : 2026-11-29");
+    expect(String(periodFilters({ from: "2026-11-27", to: null }, getProfileByDatasetId(3035)!, 8145)[1]!.val)).toContain("2026-11-27 : 2999-12-31");
+    expect(String(periodFilters({ from: null, to: "2026-11-29" }, getProfileByDatasetId(3035)!, 8145)[1]!.val)).toContain("1970-01-01 : 2026-11-29");
+    expect(periodFilters({ from: null, to: null }, getProfileByDatasetId(3035)!, 8145).length).toBe(1);
     expect(validateJobInput({ shopNo: "8145", from: "2026-02-30" }).ok).toBe(false);
   });
 });

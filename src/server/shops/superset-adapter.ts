@@ -4,6 +4,7 @@ import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAd
 import type { RetryContext } from "./retry-context";
 import { normalizeShopNo, toSourceShopNo, type ShopNo } from "./shop-identity";
 import { getProfileByDatasetId, type SourceProfile } from "./source-profile";
+export type { HttpTransport } from "./superset-http";
 export { SupersetHttpError, ChartApiError, extractStatus } from "./superset-http";
 
 const TIME_FIELD = "date_order";
