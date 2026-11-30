@@ -1,9 +1,12 @@
 /**
- * FE-4.4.4: единый жизненный цикл SPA.
+ * FE-4.4.4 / FE-4.4.4.1: единый жизненный цикл SPA.
  *
  * Готовый AppShopState создаётся один раз в main.ts; здесь — только wiring:
  * синхронизация hash → состояние, делегированные события селектора и рендер через renderApp.
  * Логика разрешения ShopNo, валидации и Lookup не дублируется.
+ *
+ * FE-4.4.4.1 (fail-closed): после успешного Lookup старый экран закрывается немедленно,
+ * не дожидаясь hashchange; парное событие для того же URL подавляется одноразово.
  */
 import { api } from "./api/client";
 import type { AppShopState, AppShopStateSnapshot } from "./app-shop-state";
@@ -44,23 +47,33 @@ function selectorProps(snapshot: AppShopStateSnapshot): ShopSelectorProps {
 /** Один экземпляр состояния на весь жизненный цикл; hash синхронизируется перед каждым рендером. */
 export function createAppBootstrap(shopState: AppShopState, env: AppEnv): AppBootstrap {
   const doRender = env.render ?? renderApp;
-  let waiters: Array<() => void> = [];
   let started: Promise<void> | null = null;
+  /** URL, применённый самим Lookup: его hashchange уже обработан защитным рендером. */
+  let selfAppliedHash: string | null = null;
+  let lastRenderedHash: string | null = null;
+  let lastRenderedShopNo: string | null = null;
 
   const render = async (): Promise<void> => {
     const hash = env.hash();
     shopState.syncFromHash(hash);                 // URL → состояние строго до рендера
-    try {
-      await doRender(env.root, hash, apiGet, shopState);
-    } finally {
-      const pending = waiters;
-      waiters = [];
-      for (const resolve of pending) resolve();
-    }
+    lastRenderedHash = hash;
+    lastRenderedShopNo = shopState.getState().selectedShopNo;
+    await doRender(env.root, hash, apiGet, shopState);
   };
 
-  /** Рендер, инициированный hashchange, разрешает ожидание явного Lookup. */
-  const waitForRender = (): Promise<void> => new Promise((resolve) => { waiters.push(resolve); });
+  /**
+   * Повторный hashchange для уже применённого URL не запускает вторую загрузку.
+   * Ожидание одноразовое и привязано к точному hash: чужая навигация не подавляется.
+   */
+  const onHashChange = (): void => {
+    const hash = env.hash();
+    if (selfAppliedHash !== null) {
+      const selfApplied = selfAppliedHash;
+      selfAppliedHash = null;
+      if (selfApplied === hash) return;
+    }
+    void render();
+  };
 
   const refreshSelector = (): void => {
     const element = env.selector();
@@ -80,15 +93,23 @@ export function createAppBootstrap(shopState: AppShopState, env: AppEnv): AppBoo
     status.setAttribute("aria-busy", snapshot.lookupStatus === "CHECKING" ? "true" : "false");
   };
 
-  /** Lookup — только по явному действию; после FOUND hashchange выполнит рендер с тем же состоянием. */
+  /**
+   * Lookup — только по явному действию. После FOUND экран обновляется немедленно:
+   * Guard закрывает старую аналитику до hashchange, а не после навигационного события.
+   */
   const handleCheck = async (): Promise<void> => {
     const before = env.hash();
     const pending = shopState.check();
     refreshSelector();                            // CHECKING
     const snapshot = await pending;
     if (snapshot.selectedShopNo === null) { refreshSelector(); return; }
-    if (env.hash() === before) { await render(); return; }
-    await waitForRender();
+    const hashAfter = env.hash();
+    if (lastRenderedHash === hashAfter && lastRenderedShopNo === snapshot.selectedShopNo) {
+      refreshSelector();                          // hashchange уже отрендерил это состояние
+      return;
+    }
+    if (hashAfter !== before) selfAppliedHash = hashAfter;
+    await render();
   };
 
   const onClick = (event: Event): void => {
@@ -104,7 +125,7 @@ export function createAppBootstrap(shopState: AppShopState, env: AppEnv): AppBoo
 
   const start = (): Promise<void> => {
     if (started !== null) return started;
-    env.onHashChange(() => { void render(); });
+    env.onHashChange(onHashChange);
     env.onDocument("click", onClick);
     env.onDocument("input", onInput);
     started = render();
