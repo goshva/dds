@@ -126,3 +126,19 @@ PATCH D / LOOKUP API        = NOT STARTED
 STAGE 2.3                   = IMPLEMENTATION IN PROGRESS / NOT ACCEPTED
 FRONTEND SHOP ID            = NO-GO
 ```
+---
+
+# OWNER DECISION — PATCH C (обновление статуса)
+
+**Дата:** 2026-11-30
+
+```
+PATCH C = ACCEPTED WITH LIMITATION
+INT32 NUMERIC FILTER LIVE VALIDATION = PENDING
+```
+
+1. Реализация использует **числовое** значение фильтра для integer-профиля (`val: [8145]`).
+2. Mock-тест подтверждает формирование фильтра `{ col: "shopno", op: "IN", val: [8145] }` и тип `number`.
+3. Реальный запрос к Superset с числовым фильтром **не выполнялся**.
+4. Mock-тест **не является** доказательством live-совместимости.
+5. Live-проверка — отдельная задача с отдельным разрешением владельца.

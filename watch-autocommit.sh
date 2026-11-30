@@ -42,8 +42,10 @@ while true; do
 
         if [ "$ELAPSED" -ge "$QUIET_PERIOD" ]; then
             echo "⏰ $(date '+%H:%M:%S') — ${ELAPSED}s тишины, запускаю autocommit.sh"
-            if ! "$AUTOCOMMIT"; then
-                echo "⚠️  autocommit.sh завершился с ошибкой (код $?)"
+            "$AUTOCOMMIT"
+            RC=$?
+            if [ "$RC" -ne 0 ]; then
+                echo "⚠️  autocommit.sh завершился с ошибкой (код $RC)"
             fi
             LAST_SNAPSHOT=""
             LAST_CHANGE_TS=0
