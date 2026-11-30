@@ -73,7 +73,8 @@ export function migrate(db: Database): void {
   const versionColumn = columns.find((column) => column.name === "version");
   if (versionColumn) {
     const declared = (versionColumn.type ?? "").toUpperCase();
-    const textCompatible = ["TEXT", "CHAR", "CLOB"].some((kind) => declared.includes(kind)); // пустой/INTEGER/REAL/NUMERIC/BLOB — несовместимы
+    // SQLite определяет affinity по первому совпадению: INT проверяется РАНЬШЕ TEXT.
+    const textCompatible = declared.includes("INT") ? false : ["CHAR", "CLOB", "TEXT"].some((kind) => declared.includes(kind));
     if (!textCompatible) {
       // Чужая legacy-схема (например INTEGER PRIMARY KEY): строковый SCHEMA_VERSION несовместим,
       // структура и содержимое schema_migrations не изменяются, Multi-Shop-таблицы уже созданы.
