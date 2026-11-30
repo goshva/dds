@@ -2,13 +2,13 @@ import { normalizeObservation } from "./jobs-schema";
 import { ChartApiError, callWithRetry, defaultTransport, type HttpTransport } from "./superset-http";
 import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAdapter } from "./jobs-runner";
 import type { RetryContext } from "./retry-context";
-import { normalizeShopNo, toSourceShopNo, type ShopNo } from "./shop-identity";
+import { matchesShopNo, normalizeShopNo, toSourceShopNo, type ShopNo } from "./shop-identity";
 import { getProfileByDatasetId, type SourceProfile } from "./source-profile";
 export type { HttpTransport } from "./superset-http";
 export { SupersetHttpError, ChartApiError, extractStatus } from "./superset-http";
 
-const TIME_FIELD = "date_order";
-const SHOP_FIELD = "shopno";
+
+
 const METRICS = ["qty_collected", "restr_orders", "was_collected", "darkkitchen_ordered"];
 const PAUSE_MS = 2000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -156,14 +156,14 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
         if (opts.isCancelled?.()) break;
         const rows = await callWithRetry(`page-${page}`, "fetch", context, retryOptions, () => transport.post("/api/v1/chart/data", {
           datasource: { id: source.datasetId, type: "table" },
-          queries: [{ filters: periodFilters(source, source.profile, source.sourceShopNo), metrics: [simple(source.profile.shopField, "COUNT", "rows_total"), ...METRICS.map((metric) => simple(metric, "SUM", `sum_${metric}`))], groupby: [SHOP_FIELD, TIME_FIELD], orderby: [[TIME_FIELD, true]], row_limit: opts.pageSize, row_offset: (page - 1) * opts.pageSize }],
+          queries: [{ filters: periodFilters(source, source.profile, source.sourceShopNo), metrics: [simple(source.profile.shopField, "COUNT", "rows_total"), ...METRICS.map((metric) => simple(metric, "SUM", `sum_${metric}`))], groupby: [source.profile.shopField, source.profile.timeField], orderby: [[source.profile.timeField, true]], row_limit: opts.pageSize, row_offset: (page - 1) * opts.pageSize }],
           result_format: "json", result_type: "full",
         }), chartRows);
         pages.push({ page, rows: rows.length });
         opts.onPage({ page, rows: rows.length });
         for (const row of rows) {
-          if (String(row[SHOP_FIELD] ?? "") !== input.shopNo && row[SHOP_FIELD] !== Number(input.shopNo)) { foreignRecords++; continue; }
-          const parsed = parseTimestamp(row[TIME_FIELD]);
+          if (!matchesShopNo(row[source.profile.shopField], source.shopNo, source.profile.shopFieldType)) { foreignRecords++; continue; }
+          const parsed = parseTimestamp(row[source.profile.timeField]);
           if (parsed.format === "missing") { missingTimestamps++; invalidOrRejectedRows++; continue; }
           if (parsed.format === "invalid") { invalidTimestamps++; invalidOrRejectedRows++; continue; }
           const metrics = Object.fromEntries(METRICS.map((metric) => { const value = row[`sum_${metric}`]; return [metric, value === null || value === undefined ? null : Number(value)]; }));
