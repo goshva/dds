@@ -1,7 +1,7 @@
 import { callWithRetry, defaultTransport, type HttpTransport } from "./superset-http";
 import { createRetryContext } from "./retry-context";
 import { getActiveSourceProfile, type SourceProfile } from "./source-profile";
-import { matchesShopNo, normalizeShopNo, toSourceShopNo } from "./shop-identity";
+import { matchesShopNo, normalizeShopNo, toSourceShopNo, type ShopNo } from "./shop-identity";
 
 export type ShopLookupCode = "SHOP_FOUND" | "UNKNOWN_SHOP" | "INVALID_SHOPNO" | "SOURCE_UNAVAILABLE";
 
@@ -16,14 +16,14 @@ export interface ShopLookupService {
 }
 
 /** Читает ответ Chart Data API строго: 2xx недостаточно, проверяется структура и значение магазина. */
-export function interpretLookupResponse(body: unknown, profile: SourceProfile, expectedShopNo: string): ShopLookupCode {
+export function interpretLookupResponse(body: unknown, profile: SourceProfile, expectedShopNo: ShopNo): ShopLookupCode {
   const result = (body as { result?: Array<{ data?: Array<Record<string, unknown>>; errors?: unknown[] }> })?.result?.[0];
   if (!result || result.errors && result.errors.length > 0) return "SOURCE_UNAVAILABLE";
   if (!Array.isArray(result.data)) return "SOURCE_UNAVAILABLE";
   if (result.data.length === 0) return "UNKNOWN_SHOP";
   if (result.data.length > 1) return "SOURCE_UNAVAILABLE"; // нарушение контракта row_limit: 1
   const row = result.data[0]!;
-  return matchesShopNo(row[profile.shopField], expectedShopNo as never, profile.shopFieldType) ? "SHOP_FOUND" : "SOURCE_UNAVAILABLE";
+  return matchesShopNo(row[profile.shopField], expectedShopNo, profile.shopFieldType) ? "SHOP_FOUND" : "SOURCE_UNAVAILABLE";
 }
 
 /** Read-only lookup магазина в источнике: аутентификация + один bounded запрос, без job и побочных эффектов. */

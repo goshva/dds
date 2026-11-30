@@ -2,11 +2,13 @@ import { Hono } from "hono";
 import { ok, notAvailable } from "../api";
 import type { JobsStore } from "./jobs-store";
 import type { Runner, SourceAdapter, PreflightInput } from "./jobs-runner";
+import type { ShopLookupService } from "./shop-lookup";
 
 export interface MultiShopApiDeps {
   store: JobsStore;
   runner: Runner;
   adapter: SourceAdapter;
+  lookup?: ShopLookupService;
   defaultPageSize?: number;
   maxPages?: number;
 }
@@ -43,6 +45,19 @@ export function validateJobInput(body: Record<string, unknown>): { ok: true; val
 export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
   const app = new Hono();
   const pageSizeDefault = deps.defaultPageSize ?? 1000;
+
+  app.get("/api/multi-shop/shops/:shopNo", async (context) => {
+    if (!deps.lookup) return context.json(notAvailable("SOURCE_UNAVAILABLE", SOURCE), 503);
+    try {
+      const result = await deps.lookup.lookup(context.req.param("shopNo"));
+      if (result.code === "SHOP_FOUND") return context.json(ok({ code: "SHOP_FOUND", shopNo: result.shopNo, datasetId: result.datasetId }, SOURCE));
+      if (result.code === "UNKNOWN_SHOP") return context.json(notAvailable("UNKNOWN_SHOP", SOURCE), 404);
+      if (result.code === "INVALID_SHOPNO") return context.json(notAvailable("INVALID_SHOPNO", SOURCE), 400);
+      return context.json(notAvailable("SOURCE_UNAVAILABLE", SOURCE), 503);
+    } catch {
+      return context.json(notAvailable("SOURCE_UNAVAILABLE", SOURCE), 503);
+    }
+  });
 
   app.post("/api/multi-shop/preflight", async (context) => {
     const body = (await context.req.json().catch(() => ({}))) as Record<string, unknown>;

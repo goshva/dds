@@ -3,6 +3,7 @@ import { JobsStore } from "./jobs-store";
 import { createRunner, type SourceAdapter } from "./jobs-runner";
 import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
 import { multiShopRoutes } from "./extraction-api";
+import { createShopLookupService } from "./shop-lookup";
 
 export { MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
 export type { SourceAdapter } from "./jobs-runner";
@@ -23,7 +24,7 @@ export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; s
   const adapter = options.adapter ?? createSupersetAdapter();
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
-  return { routes: multiShopRoutes({ store, runner, adapter }), store };
+  return { routes: multiShopRoutes({ store, runner, adapter, lookup: createShopLookupService() }), store };
 }
 
 export function multiShopStore(dbPath: string = MULTI_SHOP_DB_DEFAULT): JobsStore {
