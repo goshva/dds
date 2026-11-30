@@ -28,13 +28,13 @@ function transportFor(post: PostOutcome, auth: AuthOutcome = { status: 200, body
 
 const row = (shopno: unknown) => ({ result: [{ data: [{ shopno }] }] });
 const queryOf = (body: Record<string, unknown> | undefined) => ((body?.queries as Array<Record<string, unknown>> | undefined)?.[0] ?? {}) as Record<string, unknown>;
-const fast = { sleep: async () => {} } as const;
-const service = (transport: HttpTransport) => createShopLookupService({ transport, ...({} as Record<string, never>) });
+
+
 
 describe("STAGE 2.3 / PATCH D — shop lookup service", () => {
   test("A. магазин найден: числовой фильтр [8145], row_limit 1, только поле магазина", async () => {
     const { transport, record } = transportFor({ status: 200, body: row(8145) });
-    const result = await createShopLookupService({ transport }).lookup(" 8145 ");
+    const result = await createShopLookupService({ transport, sleep: async () => {} }).lookup(" 8145 ");
     expect(result.code).toBe("SHOP_FOUND");
     expect(result.shopNo).toBe("8145");
     expect(result.datasetId).toBe(3035);
@@ -53,7 +53,7 @@ describe("STAGE 2.3 / PATCH D — shop lookup service", () => {
 
   test("B. корректный пустой результат → UNKNOWN_SHOP, без дополнительных запросов", async () => {
     const { transport, record } = transportFor({ status: 200, body: { result: [{ data: [] }] } });
-    const result = await createShopLookupService({ transport }).lookup("8145");
+    const result = await createShopLookupService({ transport, sleep: async () => {} }).lookup("8145");
     expect(result.code).toBe("UNKNOWN_SHOP");
     expect(record.calls.filter((call) => call.startsWith("post:")).length).toBe(1);
   });
@@ -61,21 +61,21 @@ describe("STAGE 2.3 / PATCH D — shop lookup service", () => {
   test("C. строгая изоляция: чужой/null shopno → SOURCE_UNAVAILABLE, не UNKNOWN_SHOP", async () => {
     for (const value of [9108, null, undefined, "abc", 8145.5]) {
       const { transport } = transportFor({ status: 200, body: row(value) });
-      expect((await createShopLookupService({ transport }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
+      expect((await createShopLookupService({ transport, sleep: async () => {} }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
     }
   });
 
   test("C2. более одной строки при row_limit=1 → SOURCE_UNAVAILABLE", async () => {
     const { transport } = transportFor({ status: 200, body: { result: [{ data: [{ shopno: 8145 }, { shopno: 8145 }] }] } });
-    expect((await createShopLookupService({ transport }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
+    expect((await createShopLookupService({ transport, sleep: async () => {} }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
   });
 
   test("C3. integer-профиль: \"8145\" принимается правилами identity, \"08145\" — INVALID_SHOPNO без HTTP", async () => {
     const numeric = transportFor({ status: 200, body: row("8145") });
-    expect((await createShopLookupService({ transport: numeric.transport }).lookup("8145")).code).toBe("SHOP_FOUND");
+    expect((await createShopLookupService({ transport: numeric.transport, sleep: async () => {} }).lookup("8145")).code).toBe("SHOP_FOUND");
 
     const leadingZeros = transportFor({ status: 200, body: row(8145) });
-    const result = await createShopLookupService({ transport: leadingZeros.transport }).lookup("08145");
+    const result = await createShopLookupService({ transport: leadingZeros.transport, sleep: async () => {} }).lookup("08145");
     expect(result.code).toBe("INVALID_SHOPNO");
     expect(leadingZeros.record.calls.length).toBe(0); // до HTTP
   });
@@ -83,7 +83,7 @@ describe("STAGE 2.3 / PATCH D — shop lookup service", () => {
   test("D. некорректный shopNo: до HTTP, код INVALID_SHOPNO", async () => {
     for (const raw of ["12", "abc", "", "   ", "1234567"]) {
       const { transport, record } = transportFor({ status: 200, body: row(8145) });
-      expect((await createShopLookupService({ transport }).lookup(raw)).code).toBe("INVALID_SHOPNO");
+      expect((await createShopLookupService({ transport, sleep: async () => {} }).lookup(raw)).code).toBe("INVALID_SHOPNO");
       expect(record.calls.length).toBe(0);
     }
   });
@@ -98,14 +98,14 @@ describe("STAGE 2.3 / PATCH D — shop lookup service", () => {
     ];
     for (const outcome of outcomes) {
       const { transport } = transportFor(outcome);
-      const result = await createShopLookupService({ transport }).lookup("8145");
+      const result = await createShopLookupService({ transport, sleep: async () => {} }).lookup("8145");
       expect(result.code).toBe("SOURCE_UNAVAILABLE");
     }
   });
 
   test("E2. ошибка аутентификации → SOURCE_UNAVAILABLE без запроса данных", async () => {
     const { transport, record } = transportFor({ status: 200, body: row(8145) }, { status: 401 });
-    expect((await createShopLookupService({ transport }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
+    expect((await createShopLookupService({ transport, sleep: async () => {} }).lookup("8145")).code).toBe("SOURCE_UNAVAILABLE");
     expect(record.calls.filter((call) => call.startsWith("post:")).length).toBe(0);
   });
 });

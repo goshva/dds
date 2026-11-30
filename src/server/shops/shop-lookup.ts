@@ -17,8 +17,10 @@ export interface ShopLookupService {
 
 /** Читает ответ Chart Data API строго: 2xx недостаточно, проверяется структура и значение магазина. */
 export function interpretLookupResponse(body: unknown, profile: SourceProfile, expectedShopNo: ShopNo): ShopLookupCode {
-  const result = (body as { result?: Array<{ data?: Array<Record<string, unknown>>; errors?: unknown[] }> })?.result?.[0];
-  if (!result || result.errors && result.errors.length > 0) return "SOURCE_UNAVAILABLE";
+  const raw = body as { result?: Array<{ data?: unknown; errors?: unknown }> } | null | undefined;
+  const result = Array.isArray(raw?.result) ? raw!.result![0] : undefined;
+  if (!result) return "SOURCE_UNAVAILABLE";
+  if (result.errors !== undefined) return "SOURCE_UNAVAILABLE"; // любые errors (в т.ч. некорректного типа) — недостоверный источник
   if (!Array.isArray(result.data)) return "SOURCE_UNAVAILABLE";
   if (result.data.length === 0) return "UNKNOWN_SHOP";
   if (result.data.length > 1) return "SOURCE_UNAVAILABLE"; // нарушение контракта row_limit: 1
@@ -27,10 +29,11 @@ export function interpretLookupResponse(body: unknown, profile: SourceProfile, e
 }
 
 /** Read-only lookup магазина в источнике: аутентификация + один bounded запрос, без job и побочных эффектов. */
-export function createShopLookupService(options: { transport?: HttpTransport; profile?: SourceProfile } = {}): ShopLookupService {
+export function createShopLookupService(options: { transport?: HttpTransport; profile?: SourceProfile; sleep?: (ms: number) => Promise<void> } = {}): ShopLookupService {
   const transport = options.transport ?? defaultTransport();
   const events = { push: () => {} };
-  const retryOptions = { attempts: 3, sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)), events };
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const retryOptions = { attempts: 3, sleep, events };
 
   return {
     async lookup(rawShopNo: string): Promise<ShopLookupResult> {
