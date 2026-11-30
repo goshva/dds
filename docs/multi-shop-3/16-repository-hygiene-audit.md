@@ -125,3 +125,23 @@ Watcher по-прежнему запускает `autocommit.sh` после пе
 5. **Риск:** при сохранении `git add .` посторонние и мусорные файлы могут снова попасть в следующие automated commits (прецедент — файл со справкой `less` в `f8d69d0`).
 
 Скрипты **не изменялись**, watcher **не останавливался**, очистка **не выполнялась** — всё это требует отдельного разрешения владельца.
+---
+
+## 8. Update after D.9 — commit `65caab2`
+
+- HEAD: `65caab2e058e1b13bad7ecf104562d896a66806d`
+- Parent: `560cc7e017486e2f91b4bd4ee2b7c0e99302d8ce`
+- Commit message: `Automated commit: 2026-11-30 10:42:47`
+- Состав: `docs/multi-shop-3/15-stage-2-3-shop-lookup-api-report.md`, `docs/multi-shop-3/16-repository-hygiene-audit.md` (2 files changed, 78 insertions(+), 1 deletion(-))
+- `autocommit.sh` и `watch-autocommit.sh` в этом commit **не изменялись**; посторонние файлы в commit **не добавлялись**
+- В истории ветки подтверждены **три** automated commits: `f8d69d0`, `560cc7e`, `65caab2`
+- Ручные Git-операции агента и автоматические публикации описываются **раздельно**:
+
+```
+Automated commits are confirmed by Git history.
+The exact process that triggered each commit is not established.
+```
+
+- Изменения D.9 **фактически опубликованы автоматически** в commit `65caab2`; утверждение об отсутствии публикации неверно, если под публикацией понимать появление изменений в GitHub.
+- Риск автоматической публикации через watcher **ранее реализовался**. Владелец сообщил, что watcher остановлен и повторно запускать его не планирует; **системной проверкой это не подтверждено** (агент такой проверкой не располагает).
+- Скрипты в рамках D.11 **не запускать и не менять**.

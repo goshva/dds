@@ -67,11 +67,22 @@ export function migrate(db: Database): void {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_observations_ts ON shop_observations(ts_ms)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_shop ON extraction_jobs(shop_no)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_events_run ON extraction_events(run_id)`);
-  const columns = (db.query("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string }>).map((column) => column.name);
-  if (columns.includes("version")) {
+  // Legacy-совместимость: учитываем не только имя, но и объявленный тип колонки version.
+  const columns = db.query("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string; type: string; pk: number }>;
+  const names = columns.map((column) => column.name);
+  const versionColumn = columns.find((column) => column.name === "version");
+  if (versionColumn) {
+    const declared = (versionColumn.type ?? "").toUpperCase();
+    const textCompatible = ["TEXT", "CHAR", "CLOB"].some((kind) => declared.includes(kind)); // пустой/INTEGER/REAL/NUMERIC/BLOB — несовместимы
+    if (!textCompatible) {
+      // Чужая legacy-схема (например INTEGER PRIMARY KEY): строковый SCHEMA_VERSION несовместим,
+      // структура и содержимое schema_migrations не изменяются, Multi-Shop-таблицы уже созданы.
+      console.warn(`[multi-shop] schema_migrations.version объявлена как "${versionColumn.type}" (pk=${versionColumn.pk}); регистрация версии ${SCHEMA_VERSION} пропущена, схема таблицы не изменяется`);
+      return;
+    }
     const known = db.query("SELECT version FROM schema_migrations WHERE version = ?").get(SCHEMA_VERSION);
     if (!known) {
-      const fields = ["version", "name", "checksum", "applied_at"].filter((field) => columns.includes(field));
+      const fields = ["version", "name", "checksum", "applied_at"].filter((field) => names.includes(field));
       const values = fields.map((field) => (field === "version" ? SCHEMA_VERSION : field === "name" ? "multi-shop-3 backend jobs" : field === "checksum" ? createHash("sha256").update(SCHEMA_VERSION).digest("hex") : new Date().toISOString()));
       db.query(`INSERT INTO schema_migrations (${fields.join(", ")}) VALUES (${fields.map(() => "?").join(", ")})`).run(...values);
     }

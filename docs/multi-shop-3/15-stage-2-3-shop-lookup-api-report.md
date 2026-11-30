@@ -1,6 +1,6 @@
 # PATCH D — Lookup API (Stage 2.3): отчёт
 
-**Дата:** 2026-11-30 · **Branch:** `feature/multi-shop-2-extraction` · **Статус:** `PATCH D = IMPLEMENTED, OWNER ACCEPTANCE PENDING` (полный прогон проекта — FAIL, см. §I.1)
+**Дата:** 2026-11-30 · **Branch:** `feature/multi-shop-2-extraction` · **Статус:** `PATCH D = IMPLEMENTED · DOCUMENTATION RECONCILED · OWNER ACCEPTANCE = PENDING` (полный прогон проекта — FAIL, см. §I.1)
 
 ---
 
@@ -148,7 +148,7 @@ GET /api/multi-shop/shops/:shopNo
 | `bun test` (до D.7) | **1** | 987 | **5** | 4 |
 | `bun test` (после D.7) | **1** | 988 | **4** | 4 |
 
-Падения **не** относятся к тестам Multi-Shop / Lookup: в выводе присутствуют `SQLiteError: datatype mismatch` в `jobs-schema.ts:76 (migrate)` ← `jobs-store.ts:41` ← `createMultiShopApi` (`index.ts:22`) ← `createApp` (`app.ts:71/88`), ранее — известная нестабильность `catalog.sqlite is never written > readonly quick_check and counts match backup` (`src/phase1-4/tests/sqlite-readonly.test.ts:16`, таймаут 5000 мс под параллельной нагрузкой, ~19.9 с), а также `[ERROR] chart 20209 … HTTP 401 Not authorized`. Точные имена всех упавших тестов из сохранённого вывода извлечь не удалось — они не додумываются. Профильная регрессия из 9 наборов **не является** полным прогоном проекта; это различие сохраняется.
+Принадлежность падений отдельным подсистемам **не установлена** (точные имена упавших тестов и полные stack traces в сохранённом выводе отсутствуют). Зафиксировано: в выводе присутствуют `SQLiteError: datatype mismatch` в `jobs-schema.ts:76 (migrate)` ← `jobs-store.ts:41` ← `createMultiShopApi` (`index.ts:22`) ← `createApp` (`app.ts:71/88`), ранее — известная нестабильность `catalog.sqlite is never written > readonly quick_check and counts match backup` (`src/phase1-4/tests/sqlite-readonly.test.ts:16`, таймаут 5000 мс под параллельной нагрузкой, ~19.9 с), а также `[ERROR] chart 20209 … HTTP 401 Not authorized`. Точные имена всех упавших тестов из сохранённого вывода извлечь не удалось — они не додумываются. Профильная регрессия из 9 наборов **не является** полным прогоном проекта; это различие сохраняется.
 
 ```
 LOOKUP / MULTI-SHOP PROFILE = PASS (shop-lookup 9/9, multi-shop-lookup 8/8, tsc 0, diff --check 0)
@@ -161,7 +161,7 @@ FULL PROJECT REGRESSION    = FAIL (exit 1)
 PATCH A / SHOP IDENTITY   = ACCEPTED
 PATCH B / SOURCE PROFILE  = ACCEPTED
 PATCH C                   = ACCEPTED WITH LIMITATION
-PATCH D                   = IMPLEMENTED, OWNER ACCEPTANCE PENDING
+PATCH D                   = IMPLEMENTED · DOCUMENTATION RECONCILED · OWNER ACCEPTANCE = PENDING
 STAGE 2.3                 = OWNER ACCEPTANCE PENDING
 FRONTEND SHOP ID          = NO-GO
 INT32 NUMERIC FILTER LIVE VALIDATION = PENDING
@@ -204,7 +204,7 @@ but individual test attribution remains unresolved.
 PATCH A                    = ACCEPTED
 PATCH B                    = ACCEPTED
 PATCH C                    = ACCEPTED WITH LIMITATION
-PATCH D                    = DOCUMENTATION RECONCILED · OWNER ACCEPTANCE = PENDING
+PATCH D                    = IMPLEMENTED · DOCUMENTATION RECONCILED · OWNER ACCEPTANCE = PENDING
 STAGE 2.3                  = OWNER ACCEPTANCE PENDING
 
 LOOKUP / MULTI-SHOP PROFILE = PASS (82/82)
