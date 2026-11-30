@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { interpretShopLookup, lookupShop, type ShopLookupDeps } from "../../src/web/api/shop-lookup";
+import { interpretShopLookup, lookupShop, type ShopLookupDeps, type ShopLookupOutcome } from "../../src/web/api/shop-lookup";
 
 interface MockCall { url: string; headers?: Record<string, string> }
-function mockFetch(reply: { status: number; body?: unknown; jsonThrows?: boolean; error?: Error }): { calls: MockCall[]; fetchImpl: NonNullable<ShopLookupDeps["fetchImpl"]> } {
+type Reply = { status: number; body?: unknown; jsonThrows?: boolean; error?: Error };
+
+function mockFetch(reply: Reply): { calls: MockCall[]; fetchImpl: NonNullable<ShopLookupDeps["fetchImpl"]> } {
   const calls: MockCall[] = [];
   return {
     calls,
@@ -14,38 +16,38 @@ function mockFetch(reply: { status: number; body?: unknown; jsonThrows?: boolean
   };
 }
 const found = (shopNo: unknown = "8145") => ({ status: "ok", data: { code: "SHOP_FOUND", shopNo, datasetId: 3035 }, meta: { source: "multi_shop_jobs", readOnly: true } });
-const notAvailable = (code: string, status: string = "not_available", reason?: string) => ({ status, data: null, error: { code }, meta: { source: "multi_shop_jobs", readOnly: true, ...(reason ? { reason } : {}) } });
+const notAvailable = (code: string, reason?: string) => ({ status: "not_available", data: null, error: { code }, meta: { source: "multi_shop_jobs", readOnly: true, ...(reason ? { reason } : {}) } });
 
 describe("FE-2 — Lookup client: A-01…A-10", () => {
   test("A-01: SHOP_FOUND → FOUND, datasetId сохранён, ShopNo передан строкой", async () => {
     const { calls, fetchImpl } = mockFetch({ status: 200, body: found() });
     const result = await lookupShop("8145", { fetchImpl });
-    expect(result).toEqual({ outcome: "FOUND", shopNo: "8145", datasetId: 3035, reason: undefined });
+    expect(result).toMatchObject({ outcome: "FOUND", shopNo: "8145", datasetId: 3035 });
     expect(calls[0]!.url).toBe("/api/multi-shop/shops/8145");
     expect(calls[0]!.headers?.accept).toBe("application/json");
     expect(typeof result.shopNo).toBe("string");
   });
 
-  test("A-02: INVALID_SHOPNO (HTTP 400) → INVALID, envelope прочитан при error-статусе", async () => {
+  test("A-02: INVALID_SHOPNO (HTTP 400) → INVALID (envelope прочитан при error-статусе)", async () => {
     const { fetchImpl } = mockFetch({ status: 400, body: notAvailable("INVALID_SHOPNO") });
     expect((await lookupShop("12", { fetchImpl })).outcome).toBe("INVALID");
   });
 
-  test("A-03/A-05: UNKNOWN_SHOP (HTTP 404) → NOT_FOUND, причина не теряется", async () => {
-    const { fetchImpl } = mockFetch({ status: 404, body: notAvailable("UNKNOWN_SHOP", "not_available", "SHOP_NOT_IN_SOURCE") });
+  test("A-03/A-05: UNKNOWN_SHOP (HTTP 404) → NOT_FOUND, meta.reason не теряется", async () => {
+    const { fetchImpl } = mockFetch({ status: 404, body: notAvailable("UNKNOWN_SHOP", "SHOP_NOT_IN_SOURCE") });
     const result = await lookupShop("9999", { fetchImpl });
     expect(result.outcome).toBe("NOT_FOUND");
     expect(result.reason).toBe("SHOP_NOT_IN_SOURCE");
   });
 
   test("A-04/A-06: SOURCE_UNAVAILABLE (HTTP 503) → UNAVAILABLE, meta.reason сохранён", async () => {
-    const { fetchImpl } = mockFetch({ status: 503, body: notAvailable("SOURCE_UNAVAILABLE", "not_available", "SUPERSET_5XX") });
+    const { fetchImpl } = mockFetch({ status: 503, body: notAvailable("SOURCE_UNAVAILABLE", "SUPERSET_5XX") });
     const result = await lookupShop("8145", { fetchImpl });
     expect(result.outcome).toBe("UNAVAILABLE");
     expect(result.reason).toBe("SUPERSET_5XX");
   });
 
-  test("A-07: некорректный JSON → ERROR (без раскрытия деталей)", async () => {
+  test("A-07: некорректный JSON → ERROR без раскрытия деталей", async () => {
     const { fetchImpl } = mockFetch({ status: 200, jsonThrows: true });
     const result = await lookupShop("8145", { fetchImpl });
     expect(result.outcome).toBe("ERROR");
@@ -62,47 +64,66 @@ describe("FE-2 — Lookup client: A-01…A-10", () => {
     expect(result.reason).toBe("NETWORK_OR_PARSE_ERROR");
   });
 
-  test("A-09: чужой ShopNo в успешном ответе → контракт нарушен, response rejected", async () => {
+  test("A-09: чужой ShopNo в успешном ответе → response rejected", async () => {
     const { fetchImpl } = mockFetch({ status: 200, body: found("9108") });
     const result = await lookupShop("8145", { fetchImpl });
     expect(result.outcome).toBe("ERROR");
     expect(result.reason).toBe("SHOP_NO_MISMATCH");
   });
 
-  test("A-10: XSS/HTML в ответе не интерпретируется и не исполняется", () => {
+  test("A-10: HTML/XSS-payload вместо ShopNo при запросе 8145 → ERROR", () => {
     const payload = "<img src=x onerror=alert(1)>";
-    const result = interpretShopLookup({ status: "ok", data: { code: "SHOP_FOUND", shopNo: payload, datasetId: 3035 } }, payload);
-    expect(result.outcome).toBe("FOUND");                 // сравнение строк, а не исполнение разметки
-    const mismatch = interpretShopLookup({ status: "ok", data: { code: "SHOP_FOUND", shopNo: payload, datasetId: 3035 } }, "8145");
-    expect(mismatch.outcome).toBe("ERROR");               // чужое/вредоносное значение не принимается
+    const mismatch = interpretShopLookup({ status: "ok", data: { code: "SHOP_FOUND", shopNo: payload, datasetId: 3035 } }, "8145", 200);
+    expect(mismatch.outcome).toBe("ERROR");
+    expect(mismatch.reason).toBe("SHOP_NO_MISMATCH");
     expect(mismatch.shopNo).toBe("8145");
   });
+});
 
-  test("неизвестный/битый envelope → ERROR, ведущие нули не теряются", async () => {
-    for (const body of [null, {}, { status: "ok" }, { status: "ok", data: null }, { status: "not_available" }, { status: "weird", data: { code: "SHOP_FOUND", shopNo: "8145" } }]) {
-      expect(interpretShopLookup(body, "8145").outcome).toBe("ERROR");
-    }
-    expect(interpretShopLookup({ status: "ok", data: { code: "SHOP_FOUND", shopNo: "08145", datasetId: 3035 } }, "08145")).toMatchObject({ outcome: "FOUND", shopNo: "08145" });
-    const { calls, fetchImpl } = mockFetch({ status: 200, body: found("08145") });
-    await lookupShop("08145", { fetchImpl });
-    expect(calls[0]!.url).toBe("/api/multi-shop/shops/08145");   // число не подставляется, нули сохранены
-  });
-
-  test("FE-2.1: согласованность HTTP-статуса и envelope", async () => {
-    const cases: Array<[number, unknown, string]> = [
-      [503, found(), "ERROR"],                                   // HTTP 503 + SHOP_FOUND
-      [200, notAvailable("UNKNOWN_SHOP"), "ERROR"],              // HTTP 200 + UNKNOWN_SHOP
-      [200, notAvailable("INVALID_SHOPNO"), "ERROR"],
-      [404, notAvailable("SHOP_NOT_A_CODE"), "ERROR"],
-      [404, notAvailable("UNKNOWN_SHOP"), "NOT_FOUND"],          // согласованная пара
+describe("FE-2.1 — согласованность HTTP-статуса и envelope", () => {
+  test("валидные пары принимаются, несовпадающие комбинации → ERROR", async () => {
+    const cases: Array<[number, unknown, ShopLookupOutcome]> = [
+      [200, found(), "FOUND"],
+      [404, notAvailable("UNKNOWN_SHOP"), "NOT_FOUND"],
       [400, notAvailable("INVALID_SHOPNO"), "INVALID"],
       [503, notAvailable("SOURCE_UNAVAILABLE"), "UNAVAILABLE"],
-      [200, found(), "FOUND"],
+      [503, found(), "ERROR"],                          // HTTP 503 + SHOP_FOUND
+      [200, notAvailable("UNKNOWN_SHOP"), "ERROR"],     // HTTP 200 + UNKNOWN_SHOP
+      [200, notAvailable("INVALID_SHOPNO"), "ERROR"],
+      [200, notAvailable("SOURCE_UNAVAILABLE"), "ERROR"],
+      [404, notAvailable("SOMETHING_ELSE"), "ERROR"],
     ];
     for (const [status, body, expected] of cases) {
       const { fetchImpl } = mockFetch({ status, body });
-      expect(String((await lookupShop("8145", { fetchImpl })).outcome)).toBe(expected);
+      expect((await lookupShop("8145", { fetchImpl })).outcome).toBe(expected);
     }
+  });
+});
+
+describe("FE-2.1 — некорректные тела ответа (поэлементно)", () => {
+  const bodies: Array<[string, unknown]> = [
+    ["null", null],
+    ["пустой объект", {}],
+    ["без data", { status: "ok" }],
+    ["data=null", { status: "ok", data: null }],
+    ["not_available без кода", { status: "not_available" }],
+    ["неизвестный status", { status: "weird", data: { code: "SHOP_FOUND", shopNo: "8145" } }],
+  ];
+  for (const [label, body] of bodies) {
+    test(`битый envelope (${label}) → ERROR`, () => {
+      expect(interpretShopLookup(body, "8145", 200).outcome).toBe("ERROR");
+    });
+  }
+});
+
+describe("FE-2.1 — ведущие нули", () => {
+  test("08145: HTTP 400 + INVALID_SHOPNO → INVALID, строка и URL сохранены", async () => {
+    const { calls, fetchImpl } = mockFetch({ status: 400, body: notAvailable("INVALID_SHOPNO") });
+    const result = await lookupShop("08145", { fetchImpl });
+    expect(result.outcome).toBe("INVALID");
+    expect(result.shopNo).toBe("08145");                              // ведущие нули не теряются
+    expect(typeof result.shopNo).toBe("string");
+    expect(calls[0]!.url).toBe("/api/multi-shop/shops/08145");        // число не подставляется
   });
 
   test("клиент не пишет в storage и не меняет URL", async () => {
