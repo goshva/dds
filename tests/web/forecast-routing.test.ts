@@ -23,7 +23,7 @@ const INVALID = [
   "#forecast", "#forecast/replay", "#forecast/unknown/1", "#forecast/replay/2", "#forecast/shadow/4",
   "#forecast/REPLAY/1", "#forecast/Shadow/3", "#forecast/replay/1/extra", "#forecast/shadow/1/extra",
   "#forecast/<script>/1", "#forecast/replay/<script>", "#forecast//1", "#forecast/replay/",
-  "#forecast/replay/1?x=1", "#forecast/replay/%31", "#forecast/replay/ 1", "", "#", "#for", "#forecast/1/1",
+   "#forecast/replay/%31", "#forecast/replay/ 1", "", "#", "#for", "#forecast/1/1",
   // FINAL-3.3.1.1: завершающие, двойные и множественные лишние сегменты
   "#forecast/replay/1/", "#forecast/replay/1//", "#forecast/replay/1///", "#forecast/replay/1//extra",
   "#forecast/replay/1///extra", "#forecast/replay/1/extra/more", "#forecast/shadow/3/", "#forecast/shadow/3//",
@@ -117,4 +117,15 @@ describe("FINAL-3.3.1: регрессия существующих маршру�
       expect(normalizeForecastParams(parseHash(hash)).valid, hash).toBe(false);
     }
   });
+});
+
+
+test("query не влияет на валидность Forecast-маршрута", () => {
+  const route = parseHash("#forecast/replay/1?x=1");
+  const parsed = normalizeForecastParams(route);
+
+  expect(route.segmentCount).toBe(3);
+  expect(parsed.valid).toBe(true);
+  expect(parsed.mode).toBe("replay");
+  expect(parsed.horizon).toBe(1);
 });

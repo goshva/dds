@@ -1,3 +1,4 @@
+import { parseHashQuery, withShopParam } from "./shop-context";
 /**
  * UI-7.0.2.1 (D-004): чистые функции маршрутизации и валидации диапазона.
  *
@@ -50,8 +51,8 @@ export interface Route {
 
 /** Разбирает hash (с `#` или без) в Route. Неизвестная страница → DEFAULT_PAGE. */
 export function parseHash(hash: string): Route {
-  const raw = String(hash ?? "").replace(/^#/, "");
-  const parts = raw.split("/");
+  const { path } = parseHashQuery(hash);   // query отделяется от path ДО разбора сегментов
+  const parts = path.split("/");   // сегменты считаются только по path (без query)
   const [pageRaw, rangeRaw, fromRaw, toRaw] = parts;
   const page = (PAGES.find((item) => item.key === pageRaw)?.key ?? DEFAULT_PAGE) as PageKey;
   const isForecast = page === "forecast" || page === "forecast-quality" || page === "forecast-diagnostics";
@@ -108,11 +109,11 @@ export function normalizeForecastParams(route: Pick<Route, "page" | "range" | "f
 }
 
 /** Канонический hash для допустимой пары mode/horizon; при некорректных значениях — null. */
-export function forecastHref(mode: ForecastMode, horizon: ForecastHorizon): string | null {
+export function forecastHref(mode: ForecastMode, horizon: ForecastHorizon, shopNo?: string): string | null {
   const modeValid = mode === "replay" || mode === "shadow";
   const horizonValid = horizon === 1 || horizon === 3;
   if (!modeValid || !horizonValid) return null;
-  return `#forecast/${mode}/${horizon}`;
+  return withShopParam(`#forecast/${mode}/${horizon}`, shopNo ?? null);
 }
 
 /**

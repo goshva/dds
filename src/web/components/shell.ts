@@ -7,6 +7,8 @@ export interface NavSection { title: string; items: NavItem[] }
 export interface TopbarProps {
   title: string;
   shopNo: string;
+  /** Слот Shop Selector: отдельная область Topbar, не скрывается вместе с .ds-topbar-meta. */
+  selector?: TrustedHtml;
   lastUpdated: string | null;
   sourceStatus: "OK" | "PARTIAL" | "NOT_AVAILABLE";
   menuOpen?: boolean;
@@ -42,7 +44,8 @@ export function topbar(props: TopbarProps): TrustedHtml {
     <button class="ds-burger" type="button" data-ds-menu aria-label="Меню">☰</button>
     <div><div class="ds-card-title">${escapeHtml(props.title)}</div></div>
   </div>
-  <div class="ds-row ds-topbar-meta">
+  ${props.selector ? `<div class="ds-row ds-topbar-slot">${props.selector}</div>` : ""}
+<div class="ds-row ds-topbar-meta">
     <span>Магазин ${escapeHtml(props.shopNo)}</span>
     <span class="ds-badge ${statusClass}">источник: ${escapeHtml(props.sourceStatus)}</span>
     <span>обновлено: ${props.lastUpdated ? escapeHtml(props.lastUpdated) : "NOT_AVAILABLE"}</span>

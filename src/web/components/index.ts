@@ -6,3 +6,4 @@ export { emptyState, errorState, loadingState } from "./states";
 export { barChart, isSeriesClass, lineChart, type Series, type SeriesClass, type SeriesPoint } from "./charts";
 export type { DssStatus } from "../lib/format";
 export { escapeHtml, formatDate, formatNumber, formatPercent, isSafeHref, safeHref, statusClass, statusLabel, trusted, type TrustedHtml } from "../lib/format";
+export { shopSelector, SHOP_STATUS_TEXT, SHOP_INPUT_ID, SHOP_CHECK_ACTION, type ShopSelectorProps, type ShopSelectorStatus } from "./shop-selector";

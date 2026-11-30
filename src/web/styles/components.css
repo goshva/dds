@@ -48,3 +48,25 @@
 .ds-calendar-day--full { background: var(--ds-acc-soft); border-color: var(--ds-ok-border); }
 .ds-calendar-day--partial { background: var(--ds-amber-soft); border-color: var(--ds-pending-border); }
 .ds-calendar-day--missing { background: var(--ds-red-soft); border-color: var(--ds-conflict-border); }
+/* FE-4.2: Shop Selector в Topbar — видим на узких экранах, не зависит от .ds-topbar-meta */
+.ds-topbar-slot { display: flex; align-items: center; gap: var(--ds-space-2, 8px); flex-wrap: wrap; min-width: 0; }
+.ds-shop-selector { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ds-shop-row { display: flex; gap: 8px; align-items: center; min-width: 0; flex-wrap: wrap; }
+.ds-shop-input { width: 8ch; min-width: 6ch; padding: 6px 8px; }
+.ds-shop-button { white-space: nowrap; }
+.ds-shop-status { margin: 0; font-size: 0.85em; }
+.ds-shop-reason, .ds-shop-selected { margin: 0; font-size: 0.85em; }
+
+@media (max-width: 560px) {
+  .ds-topbar-slot { order: 3; width: 100%; }
+  .ds-shop-input { flex: 1 1 auto; width: auto; }
+  .ds-shop-button { flex: 0 0 auto; }
+}
+@media (max-width: 390px) {
+  .ds-shop-row { gap: 6px; }
+  .ds-shop-button { width: 100%; }
+  .ds-shop-input { width: 100%; }
+}
+@media (max-width: 360px) {
+  .ds-shop-status { font-size: 0.8em; }
+}
