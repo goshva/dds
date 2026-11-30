@@ -2,9 +2,9 @@ import { normalizeObservation } from "./jobs-schema";
 import { ChartApiError, callWithRetry, defaultTransport, type HttpTransport } from "./superset-http";
 import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAdapter } from "./jobs-runner";
 import type { RetryContext } from "./retry-context";
-
+import { normalizeShopNo, toSourceShopNo, type ShopNo } from "./shop-identity";
+import { getProfileByDatasetId, type SourceProfile } from "./source-profile";
 export { SupersetHttpError, ChartApiError, extractStatus } from "./superset-http";
-export type { HttpTransport } from "./superset-http";
 
 const TIME_FIELD = "date_order";
 const SHOP_FIELD = "shopno";
@@ -23,6 +23,37 @@ export interface AdapterOptions {
   sleep?: (ms: number) => Promise<void>;
   maxAttempts?: number;
   pauseMs?: number;
+}
+
+/** Подготовленный input источника: profile + канонический shop + значение фильтра. Формируется до HTTP. */
+export interface PreparedSourceInput {
+  profile: SourceProfile;
+  shopNo: ShopNo;
+  sourceShopNo: number | string;
+  from: string | null;
+  to: string | null;
+  datasetId: number;
+}
+
+/** Ошибки identity/profile: message — стабильный machine code, это не сетевые ошибки Superset. */
+export class SourceInputError extends Error {
+  readonly code: "SOURCE_PROFILE_NOT_FOUND" | "INVALID_SHOPNO" | "INVALID_SHOPNO_FOR_PROFILE";
+  constructor(code: "SOURCE_PROFILE_NOT_FOUND" | "INVALID_SHOPNO" | "INVALID_SHOPNO_FOR_PROFILE") {
+    super(code);
+    this.name = "SourceInputError";
+    this.code = code;
+  }
+}
+
+/** Порядок: profile → normalizeShopNo → toSourceShopNo. HTTP/authenticate здесь не вызываются. */
+export function prepareSourceInput(input: PreflightInput): PreparedSourceInput {
+  const profile = getProfileByDatasetId(input.datasetId);
+  if (!profile) throw new SourceInputError("SOURCE_PROFILE_NOT_FOUND");
+  const shopNo = normalizeShopNo(input.shopNo);
+  if (shopNo === null) throw new SourceInputError("INVALID_SHOPNO");
+  const sourceShopNo = toSourceShopNo(shopNo, profile.shopFieldType);
+  if (sourceShopNo === null) throw new SourceInputError("INVALID_SHOPNO_FOR_PROFILE");
+  return { profile, shopNo, sourceShopNo, from: input.from, to: input.to, datasetId: input.datasetId };
 }
 
 /** Календарная проверка ISO: невозможные даты (2026-02-31, 2026-13-01) и время (25:00) отклоняются. */
@@ -54,12 +85,12 @@ export function parseTimestamp(value: unknown): { ms: number | null; format: "is
   return { ms: null, format: "invalid" };
 }
 
-/** Комбинации периода: обе даты, только начало, только конец, без ограничения — ни один предел не игнорируется. */
-export function periodFilters(input: PreflightInput): Array<Record<string, unknown>> {
-  const filters: Array<Record<string, unknown>> = [{ col: SHOP_FIELD, op: "IN", val: [input.shopNo] }];
-  if (input.from && input.to) filters.push({ col: TIME_FIELD, op: "TEMPORAL_RANGE", val: `${input.from} : ${input.to}` });
-  else if (input.from) filters.push({ col: TIME_FIELD, op: "TEMPORAL_RANGE", val: `${input.from} : ${FAR_FUTURE}` });
-  else if (input.to) filters.push({ col: TIME_FIELD, op: "TEMPORAL_RANGE", val: `${EPOCH_START} : ${input.to}` });
+/** Фильтры магазина и периода: col берётся из profile, значение магазина — из identity (integer → number). */
+export function periodFilters(input: Pick<PreflightInput, "from" | "to">, profile: SourceProfile, sourceShopNo: number | string): Array<Record<string, unknown>> {
+  const filters: Array<Record<string, unknown>> = [{ col: profile.shopField, op: "IN", val: [sourceShopNo] }];
+  if (input.from && input.to) filters.push({ col: profile.timeField, op: "TEMPORAL_RANGE", val: `${input.from} : ${input.to}` });
+  else if (input.from) filters.push({ col: profile.timeField, op: "TEMPORAL_RANGE", val: `${input.from} : ${FAR_FUTURE}` });
+  else if (input.to) filters.push({ col: profile.timeField, op: "TEMPORAL_RANGE", val: `${EPOCH_START} : ${input.to}` });
   return filters;
 }
 
@@ -69,7 +100,7 @@ function chartRows(body: unknown): Array<Record<string, unknown>> {
   return result?.data ?? [];
 }
 
-/** Адаптер: retry-статистика живёт в переданном RetryContext (один на runId), а не в экземпляре. */
+/** Адаптер: retry-статистика в переданном RetryContext; profile и identity — до любого HTTP. */
 export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapter {
   const events = options.events ?? { push: () => {} };
   const transport = options.transport ?? defaultTransport();
@@ -77,7 +108,6 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
   const attempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const retryOptions = { attempts, sleep, events };
 
-  /** Стадия аутентификации выполняется один раз на контекст запуска и учитывается как login retries. */
   async function ensureAuthenticated(context: RetryContext): Promise<void> {
     if (context.authenticated) return;
     await callWithRetry("authenticate", "login", context, retryOptions, () => transport.authenticate(), () => null);
@@ -88,13 +118,14 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
     async preflight(input, opts): Promise<PreflightReport> {
       const context = opts?.retryContext;
       if (!context) throw new Error("RETRY_CONTEXT_REQUIRED");
+      const source = prepareSourceInput(input);
       await ensureAuthenticated(context);
-      const detail = await callWithRetry("dataset-detail", "metadata", context, retryOptions, () => transport.get(`/api/v1/dataset/${input.datasetId}`), (body) => body as { result?: { columns?: Array<{ column_name: string }> } });
+      const detail = await callWithRetry("dataset-detail", "metadata", context, retryOptions, () => transport.get(`/api/v1/dataset/${source.datasetId}`), (body) => body as { result?: { columns?: Array<{ column_name: string }> } });
       const columns = (detail?.result?.columns ?? []).map((column) => column.column_name);
-      const missingFields = [SHOP_FIELD, TIME_FIELD, ...METRICS].filter((field) => !columns.includes(field));
+      const missingFields = [source.profile.shopField, source.profile.timeField, ...METRICS].filter((field) => !columns.includes(field));
       const totals = await callWithRetry("preflight-totals", "fetch", context, retryOptions, () => transport.post("/api/v1/chart/data", {
-        datasource: { id: input.datasetId, type: "table" },
-        queries: [{ filters: periodFilters(input), metrics: [simple(SHOP_FIELD, "COUNT", "rows_total"), simple(TIME_FIELD, "COUNT_DISTINCT", "marks"), simple(TIME_FIELD, "MIN", "first_ts"), simple(TIME_FIELD, "MAX", "last_ts")], row_limit: 5 }],
+        datasource: { id: source.datasetId, type: "table" },
+        queries: [{ filters: periodFilters(source, source.profile, source.sourceShopNo), metrics: [simple(source.profile.shopField, "COUNT", "rows_total"), simple(source.profile.timeField, "COUNT_DISTINCT", "marks"), simple(source.profile.timeField, "MIN", "first_ts"), simple(source.profile.timeField, "MAX", "last_ts")], row_limit: 5 }],
         result_format: "json", result_type: "full",
       }), chartRows);
       const row = (totals[0] ?? {}) as Record<string, unknown>;
@@ -103,17 +134,18 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
       const warnings = missingFields.map((field) => `поле ${field} отсутствует в датасете`);
       if (first.format === "invalid" || last.format === "invalid") warnings.push("временные метки источника не распознаны (ожидается epoch ms или ISO)");
       return {
-        shopNo: input.shopNo, datasetId: input.datasetId, sourceAvailable: missingFields.length === 0,
+        shopNo: source.shopNo, datasetId: source.datasetId, sourceAvailable: missingFields.length === 0,
         totalRawRows: Number(row.rows_total ?? 0), uniqueTimestamps: Number(row.marks ?? 0),
         firstTs: first.ms === null ? null : new Date(first.ms).toISOString(),
         lastTs: last.ms === null ? null : new Date(last.ms).toISOString(),
-        fieldsAvailable: [SHOP_FIELD, TIME_FIELD, ...METRICS].filter((field) => columns.includes(field)), warnings,
+        fieldsAvailable: [source.profile.shopField, source.profile.timeField, ...METRICS].filter((field) => columns.includes(field)), warnings,
       };
     },
 
     async fetch(input, opts): Promise<FetchResult> {
       const context = opts.retryContext;
       if (!context) throw new Error("RETRY_CONTEXT_REQUIRED");
+      const source = prepareSourceInput(input);
       await ensureAuthenticated(context);
       const pages: PageResult[] = [];
       const observations: FetchResult["observations"] = [];
@@ -122,8 +154,8 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
       for (let page = 1; page <= opts.maxPages; page++) {
         if (opts.isCancelled?.()) break;
         const rows = await callWithRetry(`page-${page}`, "fetch", context, retryOptions, () => transport.post("/api/v1/chart/data", {
-          datasource: { id: input.datasetId, type: "table" },
-          queries: [{ filters: periodFilters(input), metrics: [simple(SHOP_FIELD, "COUNT", "rows_total"), ...METRICS.map((metric) => simple(metric, "SUM", `sum_${metric}`))], groupby: [SHOP_FIELD, TIME_FIELD], orderby: [[TIME_FIELD, true]], row_limit: opts.pageSize, row_offset: (page - 1) * opts.pageSize }],
+          datasource: { id: source.datasetId, type: "table" },
+          queries: [{ filters: periodFilters(source, source.profile, source.sourceShopNo), metrics: [simple(source.profile.shopField, "COUNT", "rows_total"), ...METRICS.map((metric) => simple(metric, "SUM", `sum_${metric}`))], groupby: [SHOP_FIELD, TIME_FIELD], orderby: [[TIME_FIELD, true]], row_limit: opts.pageSize, row_offset: (page - 1) * opts.pageSize }],
           result_format: "json", result_type: "full",
         }), chartRows);
         pages.push({ page, rows: rows.length });
