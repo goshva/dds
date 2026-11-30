@@ -3,6 +3,7 @@ import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from ".
 import { finalizeJobInDb, markFinalizationFailedInDb, type FailureMarkResult, type FinalizeOutcome } from "./jobs-finalize";
 import { deserializeSnapshot, serializeSnapshot, type JobConfigSnapshot } from "./job-snapshot";
 import { readMetricObservations, saveMetricObservations, verifyMetricObservations, type MetricObservation, type MetricVerifyExpectation, type MetricVerifyResult } from "./metric-observations";
+import { verifyStorageInDb } from "./jobs-storage-verify";
 import type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
 export type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
 export interface NormalizedObservation {
@@ -15,47 +16,64 @@ export interface JobRecord {
   id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
   status: JobStatus; startedAt: string | null; finishedAt: string | null; rowsReceived: number; observationsCount: number;
   pagesCount: number; errorMessage: string | null; createdAt: string;
-  snapshot: JobConfigSnapshot | null; idempotencyKey: string | null; jobKind: string;
+  snapshot: JobConfigSnapshot | null; idempotencyKey: string | null; jobKind: string; retryOfJobId: string | null;
 }
 export interface CreateJobInput {
   id: string; shopNo: string; datasetId: number; requestedFrom: string | null; requestedTo: string | null; pageSize: number;
-  snapshot?: JobConfigSnapshot | null; idempotencyKey?: string | null; jobKind?: string;
+  snapshot?: JobConfigSnapshot | null; idempotencyKey?: string | null; jobKind?: string; retryOfJobId?: string | null;
 }
-const dayStartMs = (date: string): number => Date.parse(`${date}T00:00:00.000Z`);
-const dayEndMs = (date: string): number => Date.parse(`${date}T23:59:59.999Z`);
+export type AdmissionOutcome = "CREATED" | "REUSED" | "ACTIVE";
+const ACTIVE_JOB_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
+const REUSABLE_JOB_STATUSES = ["SUCCESS", "PARTIAL", "NO_DATA"];
 export class JobsStore {
   private readonly db: Database;
   constructor(path: string) { this.db = new Database(path, { create: true }); migrate(this.db); }
   close(): void { this.db.close(); }
   createJob(input: CreateJobInput): JobRecord {
     const createdAt = new Date().toISOString();
-    this.db.query(`INSERT INTO extraction_jobs (id, shop_no, dataset_id, requested_from, requested_to, page_size, status, created_at, snapshot_json, idempotency_key, job_kind) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)`)
-      .run(input.id, input.shopNo, input.datasetId, input.requestedFrom, input.requestedTo, input.pageSize, createdAt, input.snapshot ? serializeSnapshot(input.snapshot) : null, input.idempotencyKey ?? null, input.jobKind ?? "legacy_columns");
+    this.db.query(`INSERT INTO extraction_jobs (id, shop_no, dataset_id, requested_from, requested_to, page_size, status, created_at, snapshot_json, idempotency_key, job_kind, retry_of_job_id) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?)`)
+      .run(input.id, input.shopNo, input.datasetId, input.requestedFrom, input.requestedTo, input.pageSize, createdAt, input.snapshot ? serializeSnapshot(input.snapshot) : null, input.idempotencyKey ?? null, input.jobKind ?? "legacy_columns", input.retryOfJobId ?? null);
     return this.getJob(input.id)!;
   }
   getJob(id: string): JobRecord | null {
     const row = this.db.query(`SELECT * FROM extraction_jobs WHERE id = ?`).get(id) as Record<string, unknown> | null;
     return row ? mapJob(row) : null;
   }
-  /** Поиск существующего задания по ключу идемпотентности: контракт повторного запуска. */
+  /** Поиск существующего задания по ключу идемпотентности: retry имеет тот же ключ и более позднюю дату создания. */
   findByIdempotencyKey(key: string): JobRecord | null {
     if (!key) return null;
-    const row = this.db.query(`SELECT * FROM extraction_jobs WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1`).get(key) as Record<string, unknown> | null;
+    const row = this.db.query(`SELECT * FROM extraction_jobs WHERE idempotency_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(key) as Record<string, unknown> | null;
     return row ? mapJob(row) : null;
   }
-  /** Атомарное создание: в одной транзакции проверяются все активные задания (без LIMIT) и вставляется новое. */
-  createJobExclusive(input: CreateJobInput): { created: boolean; activeJobId: string | null } {
-    const active = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
-    const placeholders = active.map(() => "?").join(", ");
-    let created = false;
-    let activeJobId: string | null = null;
+  /**
+   * Атомарная идемпотентность в одной транзакции:
+   * REUSED — терминальный успешный результат уже есть; ACTIVE — задание выполняется; CREATED — новое (в т.ч. retry после сбоя).
+   */
+  createJobIdempotent(input: CreateJobInput): { outcome: AdmissionOutcome; job: JobRecord } {
+    let outcome: AdmissionOutcome = "CREATED";
+    let jobId = input.id;
     this.db.transaction(() => {
-      const existing = this.db.query(`SELECT id FROM extraction_jobs WHERE status IN (${placeholders}) ORDER BY created_at ASC LIMIT 1`).get(...active) as { id: string } | null;
-      if (existing) { activeJobId = existing.id; return; }
-      this.createJob(input);
-      created = true;
+      let effective = input;
+      if (input.idempotencyKey) {
+        const existing = this.findByIdempotencyKey(input.idempotencyKey);
+        if (existing) {
+          if (REUSABLE_JOB_STATUSES.includes(existing.status)) { outcome = "REUSED"; jobId = existing.id; return; }
+          if (ACTIVE_JOB_STATUSES.includes(existing.status)) { outcome = "ACTIVE"; jobId = existing.id; return; }
+          // Терминальный сбой: явный повторный запуск, связанный с предыдущим заданием.
+          effective = { ...input, retryOfJobId: existing.id };
+        }
+      }
+      const placeholders = ACTIVE_JOB_STATUSES.map(() => "?").join(", ");
+      const active = this.db.query(`SELECT id FROM extraction_jobs WHERE status IN (${placeholders}) ORDER BY created_at ASC LIMIT 1`).get(...ACTIVE_JOB_STATUSES) as { id: string } | null;
+      if (active) { outcome = "ACTIVE"; jobId = active.id; return; }
+      this.createJob(effective);
     })();
-    return { created, activeJobId };
+    return { outcome, job: this.getJob(jobId)! };
+  }
+  /** Атомарное создание без ключа идемпотентности: сохраняет контракт legacy-контура. */
+  createJobExclusive(input: CreateJobInput): { created: boolean; activeJobId: string | null } {
+    const result = this.createJobIdempotent({ ...input, idempotencyKey: null });
+    return { created: result.outcome === "CREATED", activeJobId: result.outcome === "ACTIVE" ? result.job.id : null };
   }
   /** Штатная финализация (см. jobs-finalize.ts): атомарная проверка терминальности, summary и статус. */
   finalizeJob(input: { runId: string; status: JobStatus; errorMessage: string | null; counters: { loginRetries: number; metadataRetries: number; fetchRetries: number; totalRetries: number } }): FinalizeOutcome {
@@ -117,51 +135,9 @@ export class JobsStore {
     return (this.db.query(`SELECT check_name, status, expected_value, actual_value, details FROM extraction_quality WHERE run_id = ? ORDER BY id ASC`).all(runId) as Array<Record<string, string | null>>)
       .map((row) => ({ checkName: String(row.check_name), status: String(row.status), expected: row.expected_value, actual: row.actual_value, details: row.details }));
   }
-  /** Независимое чтение + баланс строк + диапазон: PASS возможен только при полном наборе доказательств. */
+  /** Независимая сверка legacy-хранилища вынесена в jobs-storage-verify.ts. */
   verifyStorage(runId: string, shopNo: string, expected: VerifyExpectation | null): VerifyResult {
-    const base: VerifyResult = {
-      runId, shopNo, table: "shop_observations",
-      rowsReceived: expected?.rowsReceived ?? 0, foreignRecords: expected?.foreignRecords ?? 0, invalidOrRejectedRows: expected?.invalidOrRejectedRows ?? 0,
-      normalized: expected?.normalized ?? 0, uniqueObservations: expected?.uniqueObservations ?? 0, droppedDuplicates: expected?.droppedDuplicates ?? 0,
-      written: expected?.written ?? 0, stored: 0, readBack: 0, sqliteForeign: 0, sqliteDuplicates: 0, sqliteUniqueHashes: 0,
-      missingHashes: 0, extraHashes: 0, expectedHashesCount: expected?.expectedHashes.length ?? 0, recomputedMismatches: 0,
-      firstTs: null, lastTs: null, boundsWithinRange: false, hashSetMatches: false, balanceOk: false, countsMatch: false,
-      result: "VERIFICATION_INCOMPLETE",
-    };
-    if (!expected || expected.expectedHashes.length === 0) return base; // нет ожидаемого набора — доказать нечего
-    const stored = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no = ?`).get(runId, shopNo) as { count: number }).count);
-    const readBack = Number((this.db.query(`SELECT COUNT(1) AS count FROM shop_observations WHERE shop_no = ? AND run_id = ?`).get(shopNo, runId) as { count: number }).count);
-    const sqliteForeign = Number((this.db.query(`SELECT COUNT(*) AS count FROM shop_observations WHERE run_id = ? AND shop_no <> ?`).get(runId, shopNo) as { count: number }).count);
-    const sqliteDuplicates = Number((this.db.query(`SELECT COUNT(*) AS count FROM (SELECT observation_hash FROM shop_observations WHERE run_id = ? GROUP BY observation_hash HAVING COUNT(*) > 1)`).get(runId) as { count: number }).count);
-    const sqliteUniqueHashes = Number((this.db.query(`SELECT COUNT(DISTINCT observation_hash) AS count FROM shop_observations WHERE run_id = ?`).get(runId) as { count: number }).count);
-    const bounds = this.db.query(`SELECT MIN(ts_ms) AS firstTs, MAX(ts_ms) AS lastTs FROM shop_observations WHERE run_id = ?`).get(runId) as { firstTs: number | null; lastTs: number | null };
-    const firstTs = bounds.firstTs === null ? null : new Date(Number(bounds.firstTs)).toISOString();
-    const lastTs = bounds.lastTs === null ? null : new Date(Number(bounds.lastTs)).toISOString();
-    const actualHashes = (this.db.query(`SELECT observation_hash FROM shop_observations WHERE run_id = ? AND shop_no = ? ORDER BY observation_hash`).all(runId, shopNo) as Array<{ observation_hash: string }>).map((row) => row.observation_hash);
-    // Независимый пересчёт хеша из фактически сохранённых полей: изменение метрики при неизменной колонке observation_hash обязательно обнаруживается.
-    const storedRows = this.db.query(`SELECT ts_ms, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered, observation_hash FROM shop_observations WHERE run_id = ? AND shop_no = ?`)
-      .all(runId, shopNo) as Array<{ ts_ms: number | null; rows_total: number | null; qty_collected: number | null; restr_orders: number | null; was_collected: number | null; darkkitchen_ordered: number | null; observation_hash: string }>;
-    const recomputedHashes = storedRows.map((row) => observationHash(runId, shopNo, {
-      tsMs: row.ts_ms === null ? null : Number(row.ts_ms),
-      rowsTotal: row.rows_total === null ? null : Number(row.rows_total),
-      metrics: { qty_collected: row.qty_collected === null ? null : Number(row.qty_collected), restr_orders: row.restr_orders === null ? null : Number(row.restr_orders), was_collected: row.was_collected === null ? null : Number(row.was_collected), darkkitchen_ordered: row.darkkitchen_ordered === null ? null : Number(row.darkkitchen_ordered) },
-    }));
-    const recomputedMismatches = storedRows.filter((row, index) => recomputedHashes[index] !== row.observation_hash).length;
-    // Сравнение выполняется по ПЕРЕСЧИТАННЫМ хешам, а не по колонке: иначе повреждение данных осталось бы незамеченным.
-    const actualSet = new Set(recomputedHashes);
-    const expectedSet = new Set(expected.expectedHashes);
-    const missingHashes = expected.expectedHashes.filter((hash) => !actualSet.has(hash)).length;
-    const extraHashes = recomputedHashes.filter((hash) => !expectedSet.has(hash)).length;
-    const balanceOk = expected.rowsReceived === expected.foreignRecords + expected.invalidOrRejectedRows + expected.normalized + expected.droppedDuplicates;
-    const lower = expected.requestedFrom === null ? null : dayStartMs(expected.requestedFrom);
-    const upper = expected.requestedTo === null ? null : dayEndMs(expected.requestedTo);
-    const boundsWithinRange = expected.normalized === 0
-      ? true
-      : bounds.firstTs !== null && bounds.lastTs !== null && (lower === null || Number(bounds.firstTs) >= lower) && (upper === null || Number(bounds.lastTs) <= upper);
-    const hashSetMatches = missingHashes === 0 && extraHashes === 0 && recomputedHashes.length === expected.expectedHashes.length && sqliteDuplicates === 0 && recomputedMismatches === 0;
-    const countsMatch = balanceOk && stored === expected.normalized && readBack === stored && expected.written === expected.normalized
-      && expected.uniqueObservations === expected.normalized && sqliteForeign === 0 && sqliteDuplicates === 0 && boundsWithinRange && hashSetMatches;
-    return { ...base, stored, readBack, sqliteForeign, sqliteDuplicates, sqliteUniqueHashes, missingHashes, extraHashes, recomputedMismatches, firstTs, lastTs, boundsWithinRange, hashSetMatches, balanceOk, countsMatch, result: countsMatch ? "SQLITE_VERIFY_PASS" : "SQLITE_VERIFY_FAIL" };
+    return verifyStorageInDb(this.db, runId, shopNo, expected);
   }
   readObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
     return this.db.query(`SELECT ts_iso, rows_total, qty_collected, restr_orders, was_collected, darkkitchen_ordered FROM shop_observations WHERE run_id = ? ORDER BY ts_ms ASC LIMIT ?`).all(runId, limit) as Array<Record<string, unknown>>;
@@ -188,5 +164,6 @@ function mapJob(row: Record<string, unknown>): JobRecord {
     snapshot: deserializeSnapshot(row.snapshot_json === null || row.snapshot_json === undefined ? null : String(row.snapshot_json)),
     idempotencyKey: row.idempotency_key === null || row.idempotency_key === undefined ? null : String(row.idempotency_key),
     jobKind: row.job_kind === null || row.job_kind === undefined ? "legacy_columns" : String(row.job_kind),
+    retryOfJobId: row.retry_of_job_id === null || row.retry_of_job_id === undefined ? null : String(row.retry_of_job_id),
   };
 }

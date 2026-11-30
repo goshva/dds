@@ -144,7 +144,7 @@ export function createRunner(store: JobsStore, adapter: SourceAdapter, options: 
         // Stage 2B.2: дневные значения Saved Metric сохраняются без повторной агрегации (canonicalOperation = NONE).
         const outcome = runMetricStages({ store, jobId, shopNo: job.shopNo, fetched, requestedFrom: job.requestedFrom, requestedTo: job.requestedTo });
         finalize(outcome.status);
-        store.appendEvent(jobId, outcome.status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${outcome.status} (metric verify=${outcome.verifyResult})`);
+        store.appendEvent(jobId, outcome.status === "SUCCESS" ? "SUCCESS" : "WARN", `TASK ${outcome.status} (metric verify=${outcome.verifyResult}${outcome.failedMandatory.length > 0 ? `; failed=${outcome.failedMandatory.join(",")}` : ""})`);
         return;
       }
       store.updateJob(jobId, { status: "SAVING" });

@@ -11,7 +11,7 @@ export interface MetricObservation {
   value: number | null;
   unit: string;
   semanticsStatus: MetricSemanticsStatus;
-  dateSource: "bucket_label" | "epoch_ms_utc";
+  dateSource: "bucket_label";
 }
 
 export interface MetricVerifyExpectation {

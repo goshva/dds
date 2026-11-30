@@ -83,10 +83,10 @@ describe("STAGE 2B.2 — time dimension", () => {
     expect(resolveTimeDimension(PROFILE, "date_supply", "week")).toEqual({ ok: false, code: "GRAIN_NOT_SUPPORTED" });
     expect(resolveTimeDimension(PROFILE, "unknown_field", "day")).toEqual({ ok: false, code: "TIME_FIELD_NOT_SUPPORTED" });
   });
-  test("parseDailyBucket: bucket-строка не сдвигается по таймзоне, epoch ms помечается UTC", () => {
+  test("parseDailyBucket: bucket-строка не сдвигается по таймзоне, epoch ms помечается неоднозначным", () => {
     expect(parseDailyBucket("2026-11-23T00:00:00")).toEqual({ date: "2026-11-23", tsMs: Date.parse("2026-11-23T00:00:00"), source: "bucket_label" });
     const ms = Date.parse("2026-11-23T00:00:00Z");
-    expect(parseDailyBucket(ms)).toEqual({ date: "2026-11-23", tsMs: ms, source: "epoch_ms_utc" });
+    expect(parseDailyBucket(ms)).toEqual({ date: null, tsMs: ms, source: "epoch_ms_ambiguous" });
     expect(parseDailyBucket(null).source).toBe("missing");
     expect(parseDailyBucket("nonsense").source).toBe("invalid");
   });

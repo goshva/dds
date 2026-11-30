@@ -50,16 +50,18 @@ export function prepareSavedMetricInput(input: PreflightInput): SavedMetricPlan 
   return { profile, shopNo, sourceShopNo, metrics: resolved.metrics, dimension: dimension.dim, from: input.from, to: input.to };
 }
 
-/**
- * Дневная метка источника: строка bucket-даты используется как есть (без сдвига таймзоны).
- * epoch ms помечается как UTC-предположение (D-3: таймзона не подтверждена).
- */
-export function parseDailyBucket(value: unknown): { date: string | null; tsMs: number | null; source: "bucket_label" | "epoch_ms_utc" | "invalid" | "missing" } {
+/** Числовая метка не интерпретируется: таймзона не подтверждена (D-3), обработка останавливается. */
+export class SavedMetricTimestampError extends Error {
+  readonly code = "AMBIGUOUS_TIMESTAMP";
+  constructor() { super("AMBIGUOUS_TIMESTAMP"); this.name = "SavedMetricTimestampError"; }
+}
+
+/** Дневная метка: строка bucket-даты используется как есть; числовая метка неоднозначна. */
+export function parseDailyBucket(value: unknown): { date: string | null; tsMs: number | null; source: "bucket_label" | "epoch_ms_ambiguous" | "invalid" | "missing" } {
   if (value === null || value === undefined || value === "") return { date: null, tsMs: null, source: "missing" };
   if (typeof value === "number") {
     if (!Number.isFinite(value) || value < 1e12) return { date: null, tsMs: null, source: "invalid" };
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? { date: null, tsMs: null, source: "invalid" } : { date: date.toISOString().slice(0, 10), tsMs: value, source: "epoch_ms_utc" };
+    return { date: null, tsMs: value, source: "epoch_ms_ambiguous" };
   }
   const text = String(value).trim();
   const match = /^(\d{4}-\d{2}-\d{2})/.exec(text);
@@ -168,6 +170,7 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
         for (const row of rows) {
           if (!matchesShopNo(row[plan.profile.shopField], plan.shopNo, plan.profile.shopFieldType)) { foreignRecords++; continue; }
           const bucket = parseDailyBucket(row.__timestamp);
+          if (bucket.source === "epoch_ms_ambiguous") throw new SavedMetricTimestampError();
           if (bucket.source === "missing") { missingTimestamps++; invalidOrRejectedRows++; continue; }
           if (bucket.source === "invalid") { invalidTimestamps++; invalidOrRejectedRows++; continue; }
           for (const metric of plan.metrics) {
@@ -177,7 +180,7 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
             const key = `${metric.metricProfileId}|${bucket.date}`;
             if (seen.has(key)) { droppedDuplicates++; continue; }
             seen.add(key);
-            metricObservations.push({ date: bucket.date!, tsMs: bucket.tsMs, metricProfileId: metric.metricProfileId, value, unit: metric.unit, semanticsStatus: metric.semanticsStatus, dateSource: bucket.source === "epoch_ms_utc" ? "epoch_ms_utc" : "bucket_label" });
+            metricObservations.push({ date: bucket.date!, tsMs: bucket.tsMs, metricProfileId: metric.metricProfileId, value, unit: metric.unit, semanticsStatus: metric.semanticsStatus, dateSource: "bucket_label" });
           }
         }
         if (rows.length < opts.pageSize) { paginationComplete = true; break; }

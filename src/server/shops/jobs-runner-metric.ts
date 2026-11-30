@@ -12,10 +12,11 @@ export interface MetricStageInput {
 }
 
 export interface MetricStageOutcome {
-  status: "SUCCESS" | "PARTIAL" | "NO_DATA";
+  status: "SUCCESS" | "PARTIAL" | "FAILED" | "NO_DATA";
   verifyResult: string;
   observationsCount: number;
   inserted: number;
+  failedMandatory: string[];
 }
 
 /**
@@ -43,6 +44,17 @@ export function runMetricStages(input: MetricStageInput): MetricStageOutcome {
     expectedHashes: [...uniqueHashes],
   });
   store.appendEvent(jobId, verify.result === "SQLITE_VERIFY_PASS" ? "SUCCESS" : "ERROR", `SQLITE VERIFY: ${verify.result} stored=${verify.stored} readBack=${verify.readBack} foreign=${verify.sqliteForeign} duplicates=${verify.sqliteDuplicates} balance=${verify.balanceOk} bounds=${verify.boundsWithinRange}`);
+  // Обязательные проверки качества: провал любой из них запрещает SUCCESS (технический результат не маскирует дефект).
+  const mandatory: Record<string, boolean> = {
+    counts_match: verify.countsMatch,
+    row_balance: verify.balanceOk,
+    hash_set: verify.hashSetMatches,
+    time_bounds: verify.boundsWithinRange,
+    duplicate_dates: fetched.droppedDuplicates === 0,
+    timestamps_valid: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0,
+    pagination_complete: fetched.paginationComplete,
+  };
+  const failedMandatory = Object.entries(mandatory).filter(([, passed]) => !passed).map(([name]) => name);
   store.saveQuality(jobId, [
     { name: "counts_match", status: verify.countsMatch ? "PASS" : "FAIL", expected: observations.length, actual: verify.stored },
     { name: "row_balance", status: verify.balanceOk ? "PASS" : "FAIL", expected: fetched.rowsReceived, actual: fetched.foreignRecords + fetched.invalidOrRejectedRows + observations.length + fetched.droppedDuplicates },
@@ -53,12 +65,13 @@ export function runMetricStages(input: MetricStageInput): MetricStageOutcome {
     { name: "duplicate_dates", status: fetched.droppedDuplicates === 0 ? "PASS" : "FAIL", expected: 0, actual: fetched.droppedDuplicates },
     { name: "null_values", status: "INFO", expected: 0, actual: observations.filter((observation) => observation.value === null).length },
     { name: "pagination_complete", status: fetched.paginationComplete ? "PASS" : "PARTIAL", expected: true, actual: fetched.paginationComplete },
+    { name: "mandatory_checks", status: failedMandatory.length === 0 ? "PASS" : "FAIL", expected: [], actual: failedMandatory },
     { name: "retries", status: "INFO", expected: 0, actual: fetched.retries, details: { runId: jobId } },
   ]);
   const status: MetricStageOutcome["status"] = observations.length === 0
     ? "NO_DATA"
-    : verify.result === "SQLITE_VERIFY_PASS" && fetched.paginationComplete
-      ? "SUCCESS"
-      : "PARTIAL";
-  return { status, verifyResult: verify.result, observationsCount: observations.length, inserted };
+    : failedMandatory.length > 0
+      ? "FAILED"
+      : "SUCCESS";
+  return { status, verifyResult: verify.result, observationsCount: observations.length, inserted, failedMandatory };
 }

@@ -3,7 +3,7 @@ import { ok, notAvailable } from "../api";
 import type { JobsStore } from "./jobs-store";
 import type { Runner, SourceAdapter, PreflightInput } from "./jobs-runner";
 import type { ShopLookupService } from "./shop-lookup";
-import { getProfileByDatasetId, getProfileById } from "./source-profile";
+import { getActiveSourceProfile, getProfileById } from "./source-profile";
 import { resolveMetricsForSource, type TimeGrain } from "./metric-profile";
 import { resolveTimeDimension } from "./time-dimension";
 import { freezeSnapshot } from "./job-snapshot";
@@ -20,8 +20,6 @@ export interface MultiShopApiDeps {
 const SHOP_RE = /^\d{3,6}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SOURCE = "multi_shop_jobs";
-const ACTIVE_STATUSES = ["QUEUED", "PREFLIGHT", "RUNNING", "NORMALIZING", "SAVING", "VERIFYING"];
-const REUSABLE_STATUSES = ["SUCCESS", "PARTIAL", "NO_DATA"];
 
 export interface JobInput {
   shopNo: string;
@@ -104,12 +102,15 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     if (!parsed.ok) return context.json(notAvailable(parsed.code, SOURCE), 400);
     const id = deps.runner.createJobId();
     const savedMetric = parsed.value.metricProfileIds.length > 0;
+    // Ключ идемпотентности: один и тот же в snapshot и в БД (не NULL при автоматической генерации).
+    const idempotencyKey = savedMetric ? (parsed.value.idempotencyKey ?? `auto-${id}`) : null;
     // Saved Metric: dataset берётся только из доверенного профиля, произвольный dataset от клиента запрещён.
     let datasetId = parsed.value.datasetId;
     let snapshot = null as ReturnType<typeof freezeSnapshot> | null;
     let jobKind = "legacy_columns";
     if (savedMetric) {
-      const source = parsed.value.sourceProfileId ? getProfileById(parsed.value.sourceProfileId) : getProfileByDatasetId(parsed.value.datasetId);
+      // dataset НИКОГДА не берётся из тела запроса: только из доверенного профиля.
+      const source = parsed.value.sourceProfileId ? getProfileById(parsed.value.sourceProfileId) : getActiveSourceProfile();
       if (!source) return context.json(notAvailable("SOURCE_PROFILE_NOT_FOUND", SOURCE), 404);
       if (body.datasetId !== undefined && Number(body.datasetId) !== source.datasetId) return context.json(notAvailable("INVALID_DATASET", SOURCE), 400);
       const metrics = resolveMetricsForSource(source.datasetId, parsed.value.metricProfileIds);
@@ -117,24 +118,19 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
       const dimension = resolveTimeDimension(source, parsed.value.timeField ?? source.dailyTimeField, (parsed.value.timeGrain ?? "day") as TimeGrain);
       if (!dimension.ok) return context.json(notAvailable(dimension.code, SOURCE), 400);
       datasetId = source.datasetId;
-      snapshot = freezeSnapshot({ shopNo: parsed.value.shopNo, from: parsed.value.from, to: parsed.value.to, timeField: dimension.dim.field, timeGrain: dimension.dim.grain, idempotencyKey: parsed.value.idempotencyKey ?? `auto-${id}` }, source, metrics.metrics, { pageSize: parsed.value.pageSize, rowLimit: parsed.value.pageSize });
+      snapshot = freezeSnapshot({ shopNo: parsed.value.shopNo, from: parsed.value.from, to: parsed.value.to, timeField: dimension.dim.field, timeGrain: dimension.dim.grain, idempotencyKey: idempotencyKey! }, source, metrics.metrics, { pageSize: parsed.value.pageSize, rowLimit: parsed.value.pageSize });
       jobKind = "saved_metric";
     }
-    if (parsed.value.idempotencyKey) {
-      const existing = deps.store.findByIdempotencyKey(parsed.value.idempotencyKey);
-      if (existing) {
-        if (REUSABLE_STATUSES.includes(existing.status)) return context.json(ok(existing, SOURCE));
-        if (ACTIVE_STATUSES.includes(existing.status)) return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
-      }
-    }
-    // Атомарная проверка «одно активное задание» выполняется в SQLite-транзакции, а не в обработчике.
-    const admission = deps.store.createJobExclusive({ id, shopNo: parsed.value.shopNo, datasetId, requestedFrom: parsed.value.from, requestedTo: parsed.value.to, pageSize: parsed.value.pageSize, snapshot, idempotencyKey: parsed.value.idempotencyKey, jobKind });
-    if (!admission.created) return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
-    deps.store.appendEvent(id, "INFO", `TASK CREATED shopno=${parsed.value.shopNo} dataset=${datasetId} kind=${jobKind}`);
-    deps.store.appendEvent(id, "INFO", `PERIOD ${parsed.value.from ?? "auto"}..${parsed.value.to ?? "auto"} pageSize=${parsed.value.pageSize}`);
-    if (snapshot) deps.store.appendEvent(id, "INFO", `SNAPSHOT ${snapshot.configVersion} metrics=${snapshot.metricProfileIds.join(",")} time=${snapshot.timeField}/${snapshot.timeGrain} tz=${snapshot.timezone}(${snapshot.timezoneStatus})`);
-    void deps.runner.run(id);
-    return context.json(ok(deps.store.getJob(id), SOURCE), 201);
+    // Атомарное решение CREATED / REUSED / ACTIVE принимается в одной SQLite-транзакции.
+    const admission = deps.store.createJobIdempotent({ id, shopNo: parsed.value.shopNo, datasetId, requestedFrom: parsed.value.from, requestedTo: parsed.value.to, pageSize: parsed.value.pageSize, snapshot, idempotencyKey, jobKind });
+    if (admission.outcome === "REUSED") return context.json(ok(admission.job, SOURCE));
+    if (admission.outcome === "ACTIVE") return context.json(notAvailable("JOB_ALREADY_ACTIVE", SOURCE), 409);
+    const runId = admission.job.id;
+    deps.store.appendEvent(runId, "INFO", `TASK CREATED shopno=${parsed.value.shopNo} dataset=${datasetId} kind=${jobKind}${admission.job.retryOfJobId ? ` retryOf=${admission.job.retryOfJobId}` : ""}`);
+    deps.store.appendEvent(runId, "INFO", `PERIOD ${parsed.value.from ?? "auto"}..${parsed.value.to ?? "auto"} pageSize=${parsed.value.pageSize}`);
+    if (snapshot) deps.store.appendEvent(runId, "INFO", `SNAPSHOT ${snapshot.configVersion} metrics=${snapshot.metricProfileIds.join(",")} time=${snapshot.timeField}/${snapshot.timeGrain} tz=${snapshot.timezone}(${snapshot.timezoneStatus})`);
+    void deps.runner.run(runId);
+    return context.json(ok(admission.job, SOURCE), 201);
   });
 
   app.get("/api/multi-shop/jobs", (context) => {

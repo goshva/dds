@@ -33,13 +33,32 @@ export interface SnapshotRequest {
   idempotencyKey: string;
 }
 
-/** Стабильная сериализация: порядок ключей фиксирован, секреты в снимок не попадают. */
-function stableStringify(value: Record<string, unknown>): string {
-  return JSON.stringify(value, Object.keys(value).sort());
+/**
+ * Рекурсивная стабильная сериализация: ключи сортируются на КАЖДОМ уровне,
+ * поэтому вложенные metricProfileVersions и queryParams учитываются полностью.
+ */
+export function stableStringify(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(",")}}`;
+}
+
+/** Глубокая заморозка: вложенные объекты и массивы также становятся неизменяемыми. */
+export function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  }
+  return value;
 }
 
 function hashOf(value: unknown): string {
-  return createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
+  return createHash("sha256").update(stableStringify(value)).digest("hex");
 }
 
 /** Заморозка снимка до создания задания: версии профилей фиксируются на момент создания. */
@@ -66,13 +85,12 @@ export function freezeSnapshot(
     to: request.to,
     queryParams: { rowLimit: options.rowLimit, pageSize: options.pageSize },
   };
-  return Object.freeze({ ...identity, configVersion: `ms2b2-${hashOf(stableStringify(identity)).slice(0, 16)}`, idempotencyKey: request.idempotencyKey });
+  return deepFreeze({ ...identity, configVersion: `ms2b2-${hashOf(identity).slice(0, 16)}`, idempotencyKey: request.idempotencyKey });
 }
 
-/** Хеш снимка: используется для доказательства неизменяемости и для ключа идемпотентности. */
+/** Хеш снимка: детерминирован и учитывает вложенные поля; используется для доказательства неизменяемости. */
 export function snapshotHash(snapshot: JobConfigSnapshot): string {
-  const { configVersion, idempotencyKey, ...rest } = snapshot;
-  return hashOf(stableStringify({ ...rest, configVersion, idempotencyKey }));
+  return hashOf(snapshot);
 }
 
 export function serializeSnapshot(snapshot: JobConfigSnapshot): string {
@@ -83,7 +101,7 @@ export function deserializeSnapshot(raw: string | null): JobConfigSnapshot | nul
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as JobConfigSnapshot;
-    return parsed && typeof parsed === "object" && typeof parsed.configVersion === "string" ? parsed : null;
+    return parsed && typeof parsed === "object" && typeof parsed.configVersion === "string" ? deepFreeze(parsed) : null;
   } catch {
     return null;
   }

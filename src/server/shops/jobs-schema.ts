@@ -81,7 +81,9 @@ export function migrate(db: Database): void {
   addColumnIfMissing(db, "extraction_jobs", "idempotency_key", "TEXT");
   addColumnIfMissing(db, "extraction_jobs", "job_kind", "TEXT NOT NULL DEFAULT 'legacy_columns'");
   addColumnIfMissing(db, "extraction_jobs", "retry_of_job_id", "TEXT");
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON extraction_jobs(idempotency_key)`);
+  // Идемпотентность: уникален только исходный (не-retry) ключ; повторный запуск связан через retry_of_job_id.
+  db.exec(`DROP INDEX IF EXISTS idx_jobs_idempotency`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency ON extraction_jobs(idempotency_key) WHERE retry_of_job_id IS NULL`);
   migrateMetricObservations(db);
   // Legacy-совместимость: учитываем не только имя, но и объявленный тип колонки version.
   const columns = db.query("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string; type: string; pk: number }>;
