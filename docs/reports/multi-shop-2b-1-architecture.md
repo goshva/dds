@@ -1,20 +1,21 @@
 # MULTI-SHOP-2B.1 — ЦЕЛЕВАЯ АРХИТЕКТУРА
 
-**Дата:** 2026-11-30 · **Ветка:** `feature/multi-shop-2-extraction` · **HEAD:** `3876b3082f9507c07639a6852626553be41c535e`
+**Дата:** 2026-11-30 · **Ветка:** `feature/multi-shop-2-extraction` · **HEAD:** `1c1fdf79a882b971594d5894128b8a9ddcc3a5a7`
 **Режим:** проектирование. Production-код не изменялся.
+**Статус:** гармонизировано в Stage 2B.1.1; решения D-1…D-8 учтены как утверждённые.
 
 ---
 
 ## 1. Принципы
 
-1. **Четыре независимых слоя:** Shop Identity ≠ Source Profile ≠ Metric Profile ≠ Forecast Profile. Смешение запрещено.
-2. **Техническая доступность ≠ семантика ≠ готовность прогноза.** Три независимые оси статусов.
-3. **Никакой ложной готовности:** `SOURCE_AVAILABLE` не означает собранные данные; `HISTORY_READY` не означает `CONFIRMED`; `METRIC_CONFIRMED` не означает `FORECAST_READY`.
-4. **Только зарегистрированные метрики.** Фронтенд не передаёт SQL, выражение, dataset или произвольное имя метрики; сервер выбирает из реестра.
-5. **ShopNo — обязательное измерение** всех данных, где нужна изоляция.
-6. **7745 legacy-контур не ломается:** default-поведение без `shopNo` сохраняется; новый контур включается явно.
-7. **Модули ≤ 200 строк**; новая абстракция вводится только при доказанной необходимости.
-8. **Ограничения Superset не скрываются:** адаптер явно различает колонки, saved metrics, временные поля и гранулярности.
+1. **Четыре независимых слоя:** Shop Identity ≠ Source Profile ≠ Metric Profile ≠ Forecast Profile.
+2. **Три независимые оси:** техническая доступность ≠ семантика ≠ готовность данных/прогноза.
+3. **Никакой ложной готовности:** `SOURCE_AVAILABLE` ≠ собранные данные; `HISTORY_READY` ≠ `CONFIRMED`; `FORECAST_READY` требует `CONFIRMED`.
+4. **Только зарегистрированные метрики.** Фронтенд не передаёт SQL, expression, dataset или произвольное имя; сервер выбирает из реестра.
+5. **ShopNo — обязательное измерение** данных, где нужна изоляция.
+6. **Legacy 7745 не меняется:** `/api/v1/*` остаётся как есть; новый контур — отдельный namespace.
+7. **Модули ≤ 200 строк**; абстракция — только при доказанной необходимости.
+8. **Ограничения Superset не скрываются:** адаптер различает колонки, saved metrics, временные поля и гранулярности.
 
 ---
 
@@ -27,46 +28,49 @@ flowchart TB
   end
 
   subgraph API["Backend API"]
-    RM["Read Model API (9 маршрутов, shop-scoped)"]
-    EX["Extraction API (/api/multi-shop/*)"]
-    LK["Lookup API (/api/multi-shop/shops/:shopNo)"]
-    CAT["Shop Catalog / Capabilities"]
+    LEG["Legacy /api/v1/* (9 аналитических, 7745, без изменений)"]
+    HL["/api/health (инфраструктурный)"]
+    RM["Multi-Shop Read Model /api/multi-shop/shops/:shopNo/read-model/*"]
+    EX["Extraction API /api/multi-shop/jobs, /preflight"]
+    LK["Lookup /api/multi-shop/shops/:shopNo"]
+    CAT["Capabilities"]
   end
 
   subgraph PROFILES["Профили (доверенные, только сервер)"]
     SI["Shop Identity"]
     SP["Source Profile"]
-    MP["Metric Profile Registry"]
+    MP["Metric Profile Registry (qty_orders_delivered)"]
     FP["Forecast Profile Registry"]
   end
 
   subgraph M3["M3 Extraction"]
     AD["Superset Adapter"]
     JR["Jobs Runner"]
-    JS["Jobs Store (SQLite)"]
+    JS["Jobs Store (SQLite, immutable snapshot)"]
     QG["Quality Gate"]
   end
 
   subgraph BUILD["Canonical / Forecast"]
-    CB["Canonical Builder"]
-    CD["Canonical Dataset (per shop)"]
+    CB["Canonical Builder (operation = NONE)"]
+    CD["Canonical Dataset (per shop/metric)"]
     FC["Forecasting Core / Shadow"]
   end
 
   subgraph SRC["Источники"]
-    SS["Superset dataset 3035 (saved metrics, date_supply)"]
+    SS["Superset dataset 3035: saved metric qty_orders_delivered, date_supply"]
     L77["Legacy 7745: canonical CSV + shadow JSONL + forecasting.sqlite"]
   end
 
+  UI --> LEG
   UI --> RM
   UI --> LK
   UI --> EX
   UI --> CAT
+  LEG --> L77
   RM --> SI
   RM --> SP
   RM --> MP
   RM --> CD
-  RM --> L77
   EX --> SI
   EX --> SP
   EX --> MP
@@ -82,7 +86,7 @@ flowchart TB
   FP --> FC
 ```
 
-**Границы:** профили (`PROFILES`) не знают о HTTP; M3 не знает о UI; Read Model не строит данные, а читает canonical/legacy; Forecast Profile не запускает extraction.
+**Границы:** профили не знают о HTTP; M3 не знает о UI; новый Read Model не читает legacy 7745 и не делает fallback; Forecasting не запускает extraction.
 
 ---
 
@@ -101,29 +105,30 @@ sequenceDiagram
   participant SS as Superset
   participant QG as Quality Gate
   participant CB as Canonical Builder
-  participant RM as Read Model
+  participant RM as Multi-Shop Read Model
 
-  UI->>API: POST /jobs {shopNo, sourceProfileId, metricProfileIds, from, to, timeField, timeGrain}
+  UI->>API: POST /jobs {shopNo, sourceProfileId, metricProfileIds, from, to, timeField, timeGrain, idempotencyKey}
   API->>SI: normalizeShopNo(shopNo)
   SI-->>API: ShopNo | INVALID_SHOPNO
-  API->>SP: resolve(sourceProfileId, shopNo)
-  SP-->>API: profile {datasetId, shopField, timeFields, grains}
-  API->>MP: resolve(metricProfileIds, profile)
-  MP-->>API: metrics [{id, kind: column|saved, unit, aggregates, semanticsStatus}]
-  API->>API: validate(timeField ∈ profile.timeFields, timeGrain ∈ profile.grains ∩ metric.grains)
-  API->>JR: create(job config + idempotencyKey)
+  API->>SP: resolve(sourceProfileId)
+  SP-->>API: profile {datasetId, shopField, defaultTimeField, dailyTimeField, supportedGrains, version}
+  API->>MP: resolve(metricProfileIds)
+  MP-->>API: metric {metricName, kind: superset_saved_metric, canonicalOperation: NONE, semanticsStatus: PROVISIONAL}
+  API->>API: validate(timeField, timeGrain) + freeze snapshot (configVersion)
+  API->>JR: create(job snapshot + idempotencyKey)
   JR->>AD: preflight(input)
   AD->>SS: POST /chart/data (COUNT/MIN/MAX)
   SS-->>AD: totals
   JR->>AD: fetch(pages)
-  AD->>SS: POST /chart/data (metrics + groupby shopno/timeField + P1D)
-  SS-->>AD: rows (daily buckets)
+  AD->>SS: POST /chart/data (metric=qty_orders_delivered, groupby shopno, granularity date_supply, P1D)
+  SS-->>AD: daily rows
   AD->>AD: matchesShopNo → foreignRecords
   JR->>QG: verify(rows, expected, shopNo, timeField, grain)
-  QG-->>JR: QualityReport
-  JR->>CB: build(observations, metric profiles, provenance)
+  QG-->>JR: QualityReport (technical/calendar/isolation)
+  JR->>CB: build(observations, metric profile, provenance)
+  CB->>CB: canonicalOperation = NONE (no re-aggregation)
   CB-->>RM: canonical dataset (per shop/metric)
-  RM-->>UI: shop-scoped read model
+  RM-->>UI: shop-scoped read model (semanticsStatus = PROVISIONAL)
 ```
 
 ---
@@ -134,113 +139,187 @@ sequenceDiagram
 |---|---|---|
 | Shop Identity | нормализация/сравнение ShopNo | метрики, прогнозы, датасеты |
 | Source Profile | dataset, поля, допустимые времена/граны, адаптер, лимиты | бизнес-смысл метрики |
-| Metric Profile | определение, единица, агрегация, граны, семантика, canonical-совместимость | запуск extraction |
+| Metric Profile | определение, единица, source aggregation, canonical operation, семантика, версия | запуск extraction |
 | Forecast Profile | требования к истории, модель, горизонты, готовность | сбор данных |
-| Superset Adapter | построение запросов, парсинг, изоляция, ошибки | бизнес-решения |
-| Jobs Runner | очередь, статусы, отмена, retry, идемпотентность | хранение canonical |
-| Jobs Store | задания, наблюдения, события, quality | трансформация метрик |
-| Quality Gate | полнота, изоляция, календарь, NULL, дубли | семантика |
-| Canonical Builder | дневной ряд по магазину/метрике, provenance | прогноз |
-| Read Model | shop-scoped чтение canonical/legacy | запись данных |
+| Superset Adapter | построение запросов (saved metric), парсинг, изоляция, ошибки | бизнес-решения |
+| Jobs Runner | очередь, статусы, отмена, retry, идемпотентность | canonical |
+| Jobs Store | задания, наблюдения, события, quality, immutable snapshot | трансформация метрик |
+| Quality Gate | техническое качество, календарь, изоляция, дубли | семантику |
+| Canonical Builder | дневной ряд (operation = NONE), provenance | прогноз, семантику |
+| Multi-Shop Read Model | shop-scoped чтение canonical/агрегатов | запись, legacy 7745 |
 | Forecast Profile | готовность прогноза | фактические данные |
 
 ---
 
-## 5. Модель готовности (три оси)
+## 5. Модель статусов (единый набор)
 
-### A. Source Availability
+### A. SourceAvailability
 
 ```ts
-type SourceAvailability = "AVAILABLE" | "UNAVAILABLE" | "NOT_CONFIGURED";
+type SourceAvailability = "UNKNOWN" | "AVAILABLE" | "UNAVAILABLE" | "NOT_CONFIGURED";
 ```
 
 | Значение | Условие |
 |---|---|
+| `UNKNOWN` | проверка не выполнялась |
 | `AVAILABLE` | preflight успешен, поля профиля найдены |
 | `UNAVAILABLE` | 401/403/429/5xx/сеть/структура |
 | `NOT_CONFIGURED` | нет Source Profile для магазина/датасета |
 
-### B. Metric Semantics
+### B. MetricSemanticsStatus
 
 ```ts
-type MetricSemantics = "CONFIRMED" | "PROVISIONAL" | "NOT_CONFIRMED" | "NOT_AVAILABLE";
+type MetricSemanticsStatus = "NOT_ASSESSED" | "PROVISIONAL" | "CONFIRMED" | "NOT_AVAILABLE";
 ```
 
-**Переходы:**
-- `NOT_CONFIRMED → PROVISIONAL` — техническая проверка (Stage 2A) + найдено определение.
-- `PROVISIONAL → CONFIRMED` — **только** письменное решение владельца с документом-подтверждением (атрибуция, единицы, фильтры).
-- `NOT_AVAILABLE → *` — после появления метрики в реестре.
-- Автоматический переход в `CONFIRMED` по HTTP-успеху **запрещён**.
+| Значение | Условие |
+|---|---|
+| `NOT_ASSESSED` | проверка не выполнялась (отличается от отрицательного результата) |
+| `PROVISIONAL` | техническая доступность подтверждена, бизнес-семантика — нет |
+| `CONFIRMED` | письменное подтверждение владельца (формула, атрибуция, единица, фильтры, документ) |
+| `NOT_AVAILABLE` | метрика не зарегистрирована/недоступна |
 
-**Что означает `CONFIRMED`:** утверждённое владельцем определение (SQL), правило атрибуции заказа к временному полю, единица измерения и допустимые фильтры; ссылка на документ/решение.
+**Переходы:** `NOT_ASSESSED → PROVISIONAL` (техническая проверка); `PROVISIONAL → CONFIRMED` (только решение владельца); `* → NOT_AVAILABLE` (метрика исчезла); автоматический переход в `CONFIRMED` по HTTP-успеху **запрещён**. `NOT_VERIFIED` и `NOT_CONFIRMED` как значения этой оси **не используются**.
 
-### C. Data / Forecast Readiness
+**Текущее:** `qty_orders_delivered = PROVISIONAL` (D-1).
+
+### C. DataReadiness
 
 ```ts
-type DataReadiness =
-  | "NOT_COLLECTED" | "COLLECTING" | "PARTIAL_HISTORY"
-  | "HISTORY_READY" | "DATA_ERROR";
-type ForecastReadiness =
-  | "FORECAST_DISABLED" | "FORECAST_NOT_READY" | "FORECAST_READY" | "FORECAST_ERROR";
+type DataReadiness = "NOT_COLLECTED" | "COLLECTING" | "PARTIAL_HISTORY" | "HISTORY_READY" | "DATA_ERROR";
 ```
 
-**Переходы:** `NOT_COLLECTED → COLLECTING → PARTIAL_HISTORY → HISTORY_READY`; при ошибке — `DATA_ERROR`. Прогноз: `FORECAST_DISABLED` без Forecast Profile; `FORECAST_NOT_READY` при недостаточной истории; `FORECAST_READY` при выполнении требований профиля.
+**Переходы:** `NOT_COLLECTED → COLLECTING → PARTIAL_HISTORY → HISTORY_READY`; ошибка → `DATA_ERROR`; `PARTIAL_HISTORY` — история есть, но календарь/период неполны.
 
-### Capabilities (вычисляются на сервере)
+### D. ForecastReadiness
+
+```ts
+type ForecastReadiness = "FORECAST_DISABLED" | "FORECAST_NOT_READY" | "FORECAST_READY" | "FORECAST_ERROR";
+```
+
+**Переходы:** `FORECAST_DISABLED` (нет профиля **или** `semanticsStatus ≠ CONFIRMED`) → `FORECAST_NOT_READY` (профиль есть, условий не хватает) → `FORECAST_READY` (все условия) ; ошибка → `FORECAST_ERROR`.
+
+**Текущее для 9108:** `semanticsStatus = PROVISIONAL`, `forecastReadiness = FORECAST_DISABLED` (D-8).
+
+### E. TimeFieldStatus и TimezoneStatus
+
+```ts
+type TimeFieldStatus = "NOT_ASSESSED" | "TECHNICALLY_SUPPORTED" | "DAILY_GRAIN_VERIFIED" | "SEMANTICS_CONFIRMED";
+type TimezoneStatus = "NOT_CONFIRMED" | "ASSUMED" | "CONFIRMED";
+```
+
+Три независимых уровня для временного поля: техническая поддержка, пригодность для дневной группировки, подтверждение бизнес-семантики (D-2). `date_supply` = `DAILY_GRAIN_VERIFIED`; `date_order` = `TECHNICALLY_SUPPORTED`. Таймзона `Europe/Moscow` = `ASSUMED` (историческая настройка 7745), не `CONFIRMED` (D-3).
+
+### F. JobStatus (существующий M3, без изменений)
+
+```ts
+type JobStatus = "QUEUED" | "PREFLIGHT" | "RUNNING" | "NORMALIZING" | "SAVING" | "VERIFYING"
+  | "SUCCESS" | "PARTIAL" | "NO_DATA" | "FAILED" | "CANCELLED" | "INTERRUPTED";
+```
+
+`jobs-schema.ts:93`. Новые значения не вводятся; маппинг на DataReadiness — в harmonization-отчёте.
+
+---
+
+## 6. Capabilities
 
 ```ts
 interface Capabilities {
-  canViewOverview: boolean;
-  canViewHistory: boolean;
-  canViewForecasts: boolean;
-  canViewReconciliation: boolean;
-  canRunShadow: boolean;
-  canRunReplay: boolean;
+  shopNo: ShopNo;
+  sourceAvailability: SourceAvailability;
+  metrics: Array<{
+    metricProfileId: string;
+    semanticsStatus: MetricSemanticsStatus;
+    dataReadiness: DataReadiness;
+    forecastReadiness: ForecastReadiness;
+  }>;
+  canonicalAvailable: boolean;
+  forecastAvailable: boolean;
 }
 ```
 
-**Инварианты:** `canViewHistory = (dataReadiness === "HISTORY_READY")`; `canViewForecasts = (forecastReadiness === "FORECAST_READY")`; `canViewOverview` — при любом `SourceAvailability === "AVAILABLE"` **с явной пометкой семантики** (overview может показывать источник без истории).
-
-**Запрещено:** выводить capabilities из названия/номера магазина; показывать нули вместо отсутствующих данных.
+**Инварианты:** `canonicalAvailable = (dataReadiness === "HISTORY_READY")`; `forecastAvailable = (forecastReadiness === "FORECAST_READY")`; `forecastReadiness ≠ FORECAST_DISABLED` ⇒ `semanticsStatus === "CONFIRMED"`; capabilities не выводятся из номера магазина; нули не подставляются вместо отсутствующих данных.
 
 ---
 
-## 6. Обработка ошибок
+## 7. API-границы
 
-| Класс | Пример | HTTP/статус | UI |
-|---|---|---|---|
-| Identity | `INVALID_SHOPNO` | 400 | сообщение о формате |
-| Profile | `SOURCE_PROFILE_NOT_FOUND` | 500/409 | конфигурационная ошибка |
-| Metric | `UNKNOWN_METRIC_PROFILE` | 400/409 | метрика не зарегистрирована |
-| Time | `UNSUPPORTED_TIME_FIELD`, `UNSUPPORTED_GRAIN` | 400 | недопустимое поле/гранулярность |
-| Source | `SOURCE_UNAVAILABLE` | 503 | источник недоступен |
-| Isolation | `MIXED_DATA` | 500 (задание FAILED) | критическая ошибка |
-| Data | `NO_DATA` | 200 `not_available` | нет данных |
-| Semantics | `METRIC_NOT_CONFIRMED` | 200 `not_available` | причина |
-| Forecast | `FORECAST_NOT_AVAILABLE` | 200 `not_available` | причина |
+| Контур | Маршруты | Изменения в 2B |
+|---|---|---|
+| Legacy | `/api/v1/*` (9 аналитических) | **не меняются** (пути, поведение, формат, источники 7745) |
+| Инфраструктура | `/api/health` | не Read Model; не меняется |
+| Lookup | `/api/multi-shop/shops/:shopNo` | без изменений |
+| Extraction | `/api/multi-shop/preflight`, `/api/multi-shop/jobs*` | аддитивное расширение входа |
+| Новый Read Model | `/api/multi-shop/shops/:shopNo/read-model/*` | **новый namespace** |
 
-**Правило:** отсутствие данных ≠ ошибка; `NULL ≠ 0`; ошибки не раскрывают пути, SQL и секреты.
+**Запрещено:** fallback на 7745 для неизвестного/неподготовленного магазина; добавление `shopNo` в legacy `/api/v1/*`; изменение legacy-источников.
 
 ---
 
-## 7. Совместимость с 7745
+## 8. Canonical Builder: правило агрегации (критично)
+
+`qty_orders_delivered` — **Saved Metric**, уже вычисляемая Superset:
+
+```sql
+COUNT(DISTINCT IF(status_name = 'Успешно завершен', COALESCE(id_general, id_order), NULL))
+```
+
+При группировке `date_supply/P1D` Superset возвращает **дневное** значение.
+
+**Запрещено повторно суммировать дневные значения в Canonical Builder.** `canonicalOperation = NONE`: значение сохраняется как получено. Дубли одной даты — ошибка/quality case, не суммирование по умолчанию. Агрегация по нескольким дням при последующем анализе допустима только как сумма непересекающихся дней и требует отдельного подтверждения.
+
+---
+
+## 9. NULL и календарные пропуски (D-5)
+
+| Случай | Политика |
+|---|---|
+| NULL в значении метрики | сохраняется как `null`, не заменяется нулём |
+| NULL во временном поле | не превращается в дату; rejected/quarantine + счётчик качества |
+| Отсутствие календарной даты | остаётся отсутствующей строкой; фиксируется в `calendarGaps` |
+| Дублирующая дата | ошибка/quality case; автоматическое суммирование запрещено |
+| Отсутствующая страница Extraction | `paginationComplete = false`; quality FAIL |
+
+Интерполяция и фиктивные наблюдения запрещены. Отсутствие записи ≠ нулевое значение.
+
+---
+
+## 10. Обработка ошибок
+
+| Класс | Пример | HTTP/статус |
+|---|---|---|
+| Identity | `INVALID_SHOPNO` | 400 |
+| Profile | `SOURCE_PROFILE_NOT_FOUND` | 404 |
+| Metric | `METRIC_PROFILE_NOT_FOUND`, `METRIC_NOT_ALLOWED_FOR_SOURCE` | 404/400 |
+| Time | `TIME_FIELD_NOT_SUPPORTED`, `GRAIN_NOT_SUPPORTED` | 400 |
+| Source | `SOURCE_UNAVAILABLE` | 503 |
+| Isolation | `MIXED_DATA`, `ISOLATION_VIOLATION` | 422 (job FAILED) |
+| Data | `NO_DATA` | 200 `not_available` |
+| Semantics | `METRIC_NOT_CONFIRMED` | 200 `not_available` |
+| Forecast | `FORECAST_NOT_AVAILABLE` | 200 `not_available` |
+
+Правило: отсутствие данных ≠ ошибка; `NULL ≠ 0`; ошибки не раскрывают пути, SQL и секреты.
+
+---
+
+## 11. Совместимость с 7745
 
 | Аспект | Решение |
 |---|---|
-| API | `/api/v1/*` не меняет семантику; `shopNo` — аддитивный query-параметр; без него — 7745 + `meta.shopNo` |
+| Legacy API | `/api/v1/*` не меняется |
 | Источники | `CANONICAL_CSV`/`SHADOW_DIR`/SQLite читаются как прежде |
-| Canonical | старый файл 7745 не перемещается; новые — `data/processed/forecasting/<shop>/` |
-| SQLite | существующие таблицы не меняются в 2B.1; миграции — отдельно |
+| Canonical | файл 7745 не перемещается и не перезаписывается |
+| SQLite | существующие таблицы не меняются в 2B; миграции — отдельно |
 | Shadow | контур 7745 не затрагивается |
-| Multi-shop | отдельный контур `/api/multi-shop/*` |
+| Multi-shop | отдельный namespace и отдельные профили |
 
 ---
 
-## 8. Безопасность
+## 12. Безопасность
 
-1. Фронтенд передаёт только `shopNo`, `sourceProfileId`, `metricProfileIds`, `from`, `to`, `timeField`, `timeGrain`.
-2. `datasetId`, SQL, выражение метрики, `shopField` — только из доверенных профилей.
-3. `timeField` проверяется по `profile.timeFields`; `timeGrain` — по пересечению `profile.grains ∩ metric.grains`.
-4. Saved metric ссылается на запись реестра, а не на произвольную строку.
-5. Ответ валидируется по структуре; `shopno` проверяется в каждой строке.
-6. Секреты и сырые ответы не логируются и не сохраняются.
+1. Клиент передаёт только `shopNo`, `sourceProfileId`, `metricProfileIds`, `from`, `to`, `timeField`, `timeGrain`, `idempotencyKey`.
+2. `datasetId`, SQL, `metricName`, `shopField` — только из доверенных профилей.
+3. `timeField` ∈ `SourceProfile.supportedTimeFields`; `timeGrain` ∈ `supportedGrains ∩ allowedGrains`.
+4. Saved metric ссылается на запись реестра; numeric ID не обязателен.
+5. Ответ валидируется построчно; `shopno` проверяется в каждой строке.
+6. Секреты и сырые ответы не логируются и не сохраняются; snapshot Job не содержит секретов.
