@@ -1,0 +1,53 @@
+read -s -p "Superset password: " SUPERSET_PASSWORD
+echo
+
+curl -sS \
+  -D response.headers \
+  -o response.html \
+  -w '\nHTTP_STATUS=%{http_code}\n' \
+  'https://superset.svc.vkusvill.ru/login/?next=%2Fsuperset%2Fwelcome%2F' \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode 'username=aosmanov' \
+  --data-urlencode "password=super49aosmanov26set46" \
+  --data-urlencode 'csrf_token='
+
+unset SUPERSET_PASSWORD
+
+
+read -s -p "Superset password: " SUPERSET_PASSWORD
+echo
+
+RESPONSE_FILE="$(mktemp)"
+
+HTTP_CODE=$(
+  jq -n \
+    --arg username "aosmanov" \
+    --arg password "super49aosmanov26set46" \
+    --arg provider "db" \
+    '{
+      username: $username,
+      password: $password,
+      provider: $provider,
+      refresh: true
+    }' |
+  curl -sS \
+    -o "$RESPONSE_FILE" \
+    -w '%{http_code}' \
+    -X POST \
+    'https://superset.svc.vkusvill.ru/api/v1/security/login' \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json' \
+    --data-binary @-
+)
+
+unset SUPERSET_PASSWORD
+
+echo "HTTP_STATUS=$HTTP_CODE"
+
+jq '{
+  access_token_received: ((.access_token // "") != ""),
+  refresh_token_received: ((.refresh_token // "") != ""),
+  response_keys: keys
+}' "$RESPONSE_FILE"
+
+rm -f "$RESPONSE_FILE"

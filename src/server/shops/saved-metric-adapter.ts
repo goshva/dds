@@ -7,6 +7,9 @@ import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAd
 import type { RetryContext } from "./retry-context";
 import type { MetricObservation } from "./metric-observations";
 import type { AdapterOptions } from "./superset-adapter";
+import { parseDailyBucket, SavedMetricTimestampError } from "./daily-bucket";
+export { parseDailyBucket, SavedMetricTimestampError } from "./daily-bucket";
+export type { DailyBucketSource, DailyBucketPeriod } from "./daily-bucket";
 
 const DEFAULT_MAX_ATTEMPTS = 3;
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,25 +53,7 @@ export function prepareSavedMetricInput(input: PreflightInput): SavedMetricPlan 
   return { profile, shopNo, sourceShopNo, metrics: resolved.metrics, dimension: dimension.dim, from: input.from, to: input.to };
 }
 
-/** Числовая метка не интерпретируется: таймзона не подтверждена (D-3), обработка останавливается. */
-export class SavedMetricTimestampError extends Error {
-  readonly code = "AMBIGUOUS_TIMESTAMP";
-  constructor() { super("AMBIGUOUS_TIMESTAMP"); this.name = "SavedMetricTimestampError"; }
-}
-
-/** Дневная метка: строка bucket-даты используется как есть; числовая метка неоднозначна. */
-export function parseDailyBucket(value: unknown): { date: string | null; tsMs: number | null; source: "bucket_label" | "epoch_ms_ambiguous" | "invalid" | "missing" } {
-  if (value === null || value === undefined || value === "") return { date: null, tsMs: null, source: "missing" };
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value < 1e12) return { date: null, tsMs: null, source: "invalid" };
-    return { date: null, tsMs: value, source: "epoch_ms_ambiguous" };
-  }
-  const text = String(value).trim();
-  const match = /^(\d{4}-\d{2}-\d{2})/.exec(text);
-  if (!match) return { date: null, tsMs: null, source: "invalid" };
-  const ms = Date.parse(text);
-  return { date: match[1]!, tsMs: Number.isNaN(ms) ? null : ms, source: "bucket_label" };
-}
+/** Разбор дневной метки вынесен в daily-bucket.ts (лимит 200 строк на файл). */
 
 function chartRows(body: unknown): Array<Record<string, unknown>> {
   const result = (body as { result?: Array<{ data?: Array<Record<string, unknown>>; errors?: unknown[] }> })?.result?.[0];
@@ -160,7 +145,7 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
       await ensureAuthenticated(context);
       const pages: PageResult[] = [];
       const metricObservations: MetricObservation[] = [];
-      let foreignRecords = 0; let invalidTimestamps = 0; let missingTimestamps = 0; let droppedDuplicates = 0; let invalidOrRejectedRows = 0; let paginationComplete = false;
+      let foreignRecords = 0; let invalidTimestamps = 0; let missingTimestamps = 0; let droppedDuplicates = 0; let invalidOrRejectedRows = 0; let paginationComplete = false; let outOfPeriodTimestamps = 0;
       const seen = new Set<string>();
       for (let page = 1; page <= opts.maxPages; page++) {
         if (opts.isCancelled?.()) break;
@@ -169,10 +154,13 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
         opts.onPage({ page, rows: rows.length });
         for (const row of rows) {
           if (!matchesShopNo(row[plan.profile.shopField], plan.shopNo, plan.profile.shopFieldType)) { foreignRecords++; continue; }
-          const bucket = parseDailyBucket(row.__timestamp);
-          if (bucket.source === "epoch_ms_ambiguous") throw new SavedMetricTimestampError();
+          const bucket = parseDailyBucket(row.__timestamp, { from: plan.from, to: plan.to });
           if (bucket.source === "missing") { missingTimestamps++; invalidOrRejectedRows++; continue; }
-          if (bucket.source === "invalid") { invalidTimestamps++; invalidOrRejectedRows++; continue; }
+          if (bucket.source === "out_of_period") { outOfPeriodTimestamps++; invalidOrRejectedRows++; continue; }
+          if (bucket.source !== "bucket_label" && bucket.source !== "chart_epoch_utc_midnight") {
+            // Неподтверждённый формат метки: дату не угадываем, обработка останавливается.
+            throw new SavedMetricTimestampError(bucket.source === "ambiguous_zone" ? "AMBIGUOUS_TIMEZONE" : bucket.source === "ambiguous_time" ? "AMBIGUOUS_TIMESTAMP" : "INVALID_TIMESTAMP");
+          }
           for (const metric of plan.metrics) {
             const raw = row[metric.metricName];
             const value = raw === null || raw === undefined ? null : Number(raw);
@@ -180,7 +168,7 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
             const key = `${metric.metricProfileId}|${bucket.date}`;
             if (seen.has(key)) { droppedDuplicates++; continue; }
             seen.add(key);
-            metricObservations.push({ date: bucket.date!, tsMs: bucket.tsMs, metricProfileId: metric.metricProfileId, value, unit: metric.unit, semanticsStatus: metric.semanticsStatus, dateSource: "bucket_label" });
+            metricObservations.push({ date: bucket.date!, tsMs: bucket.tsMs, metricProfileId: metric.metricProfileId, value, unit: metric.unit, semanticsStatus: metric.semanticsStatus, dateSource: bucket.source });
           }
         }
         if (rows.length < opts.pageSize) { paginationComplete = true; break; }
@@ -189,7 +177,7 @@ export function createSavedMetricAdapter(options: AdapterOptions = {}): SourceAd
       return {
         pages, rowsReceived: pages.reduce((total, entry) => total + entry.rows, 0), observations: [], metricObservations,
         foreignRecords, retries: context.counters.totalRetries, paginationComplete, countsConsistent: uniqueDates === metricObservations.length,
-        uniqueTimestamps: uniqueDates, droppedDuplicates, invalidTimestamps, missingTimestamps, invalidOrRejectedRows,
+        uniqueTimestamps: uniqueDates, droppedDuplicates, invalidTimestamps, missingTimestamps, invalidOrRejectedRows, outOfPeriodTimestamps,
         loginRetries: context.counters.loginRetries, metadataRetries: context.counters.metadataRetries, fetchRetries: context.counters.fetchRetries,
       };
     },

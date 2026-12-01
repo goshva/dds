@@ -132,8 +132,8 @@ describe("STAGE 2B.2.1 — DEFECT 3: mandatory quality checks gate the job statu
 });
 
 describe("STAGE 2B.2.1 — DEFECT 4: ambiguous numeric timestamp fails closed", () => {
-  test("числовая метка времени останавливает обработку с AMBIGUOUS_TIMESTAMP", async () => {
-    const rows = DATES.map((date, index) => ({ __timestamp: Date.parse(date), shopno: 9107, qty_orders_delivered: 1300 + index }));
+  test("числовая метка с ненулевым временем останавливает обработку с AMBIGUOUS_TIMESTAMP", async () => {
+    const rows = DATES.map((date, index) => ({ __timestamp: Date.parse(date) + 3_600_000, shopno: 9107, qty_orders_delivered: 1300 + index }));
     const transport: HttpTransport = {
       async authenticate(): Promise<HttpResponse> { return { status: 200, body: null }; },
       async get(): Promise<HttpResponse> { return { status: 200, body: { result: { columns: [{ column_name: "shopno" }, { column_name: "date_supply" }], metrics: [{ metric_name: "qty_orders_delivered" }] } } }; },

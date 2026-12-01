@@ -40,6 +40,8 @@ export interface FetchResult {
   fetchRetries?: number;
   /** Stage 2B.2: дневные наблюдения Saved Metric (колоночный контур оставляет observations). */
   metricObservations?: MetricObservation[];
+  /** Метки вне запрошенного периода: отклоняются и переводят обязательную проверку в FAIL. */
+  outOfPeriodTimestamps?: number;
 }
 export type { RetryEvent } from "./retry-context";
 /** Адаптер источника: реальная реализация использует Superset Chart API; тесты подставляют мок. */

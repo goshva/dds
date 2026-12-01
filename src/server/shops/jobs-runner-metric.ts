@@ -52,6 +52,7 @@ export function runMetricStages(input: MetricStageInput): MetricStageOutcome {
     time_bounds: verify.boundsWithinRange,
     duplicate_dates: fetched.droppedDuplicates === 0,
     timestamps_valid: fetched.invalidTimestamps === 0 && fetched.missingTimestamps === 0,
+    timestamps_in_period: (fetched.outOfPeriodTimestamps ?? 0) === 0,
     pagination_complete: fetched.paginationComplete,
   };
   const failedMandatory = Object.entries(mandatory).filter(([, passed]) => !passed).map(([name]) => name);

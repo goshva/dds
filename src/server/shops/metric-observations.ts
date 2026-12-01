@@ -11,7 +11,8 @@ export interface MetricObservation {
   value: number | null;
   unit: string;
   semanticsStatus: MetricSemanticsStatus;
-  dateSource: "bucket_label";
+  /** Происхождение календарной метки: строковая bucket-дата или числовая полночь UTC Chart API. */
+  dateSource: "bucket_label" | "chart_epoch_utc_midnight";
 }
 
 export interface MetricVerifyExpectation {
@@ -42,6 +43,13 @@ export function metricObservationHash(runId: string, shopNo: string, observation
   return createHash("sha256").update(`${runId}|${shopNo}|${observation.metricProfileId}|${observation.date}|${value}`).digest("hex");
 }
 
+/** Аддитивная колонка: существующие записи и значения не пересчитываются. */
+function addColumnIfMissing(db: Database, table: string, column: string, definition: string): void {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (columns.some((entry) => entry.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
 export function migrateMetricObservations(db: Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS shop_metric_observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,9 +60,14 @@ export function migrateMetricObservations(db: Database): void {
     value REAL,
     unit TEXT NOT NULL,
     semantics_status TEXT NOT NULL,
+    source_ts_ms INTEGER,
+    date_source TEXT NOT NULL DEFAULT 'bucket_label',
     observation_hash TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`);
+  // Совместимость с базой, созданной до появления полей происхождения метки.
+  addColumnIfMissing(db, "shop_metric_observations", "source_ts_ms", "INTEGER");
+  addColumnIfMissing(db, "shop_metric_observations", "date_source", "TEXT NOT NULL DEFAULT 'bucket_label'");
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_obs_hash ON shop_metric_observations(run_id, observation_hash)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_metric_obs_shop ON shop_metric_observations(shop_no)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_metric_obs_run ON shop_metric_observations(run_id)`);
@@ -62,12 +75,12 @@ export function migrateMetricObservations(db: Database): void {
 }
 
 export function saveMetricObservations(db: Database, runId: string, shopNo: string, observations: readonly MetricObservation[]): number {
-  const insert = db.query(`INSERT OR IGNORE INTO shop_metric_observations (run_id, shop_no, metric_profile_id, date, value, unit, semantics_status, observation_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insert = db.query(`INSERT OR IGNORE INTO shop_metric_observations (run_id, shop_no, metric_profile_id, date, value, unit, semantics_status, source_ts_ms, date_source, observation_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const createdAt = new Date().toISOString();
   let inserted = 0;
   db.transaction(() => {
     for (const observation of observations) {
-      const result = insert.run(runId, shopNo, observation.metricProfileId, observation.date, observation.value, observation.unit, observation.semanticsStatus, metricObservationHash(runId, shopNo, observation), createdAt);
+      const result = insert.run(runId, shopNo, observation.metricProfileId, observation.date, observation.value, observation.unit, observation.semanticsStatus, observation.tsMs, observation.dateSource, metricObservationHash(runId, shopNo, observation), createdAt);
       inserted += Number(result.changes ?? 0);
     }
   })();
@@ -75,7 +88,7 @@ export function saveMetricObservations(db: Database, runId: string, shopNo: stri
 }
 
 export function readMetricObservations(db: Database, runId: string, limit = 100): Array<Record<string, unknown>> {
-  return db.query(`SELECT date, metric_profile_id, value, unit, semantics_status FROM shop_metric_observations WHERE run_id = ? ORDER BY date ASC LIMIT ?`).all(runId, limit) as Array<Record<string, unknown>>;
+  return db.query(`SELECT date, metric_profile_id, value, unit, semantics_status, source_ts_ms, date_source FROM shop_metric_observations WHERE run_id = ? ORDER BY date ASC LIMIT ?`).all(runId, limit) as Array<Record<string, unknown>>;
 }
 
 /** Независимая сверка: пересчёт хешей из сохранённых полей, баланс строк, границы периода. */
