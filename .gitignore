@@ -127,3 +127,13 @@ bun-debug.log*
 reports/phase-01-9/_*.txt
 reports/phase-01-9/*_findings.json
 reports/public/**/*.raw.md
+
+# ==========================================
+# MS2 Stage 0 — sensitive/temporary artifacts
+# Never commit agent temp files or raw auth dumps
+# ==========================================
+_tmp_*
+laststep.txt
+curl.txt
+response.headers
+response.html

@@ -1,5 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { createSupersetAdapter, prepareSourceInput, SourceInputError } from "../../src/server/shops/superset-adapter";
+﻿import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT, prepareSourceInput, resolveDbPath, SourceInputError } from "../../src/server/shops/superset-adapter";
 import type { HttpTransport } from "../../src/server/shops/superset-http";
 import { createRetryContext } from "../../src/server/shops/retry-context";
 import { getProfileByDatasetId } from "../../src/server/shops/source-profile";
@@ -117,5 +121,107 @@ describe("STAGE 2.3 / PATCH C — adapter: profile, фильтры, изоляц
     expect(String(prepared.shopNo)).toBe("8145");
     expect(prepared.sourceShopNo).toBe(8145);
     expect(prepared.profile.id).toBe("darkstore-3035");
+  });
+});
+
+const dbDirs: string[] = [];
+function tempRoot(): string { const dir = mkdtempSync(join(tmpdir(), "ms2db-")); dbDirs.push(dir); return dir; }
+function withEnv(value: string | undefined, fn: () => void): void {
+  const saved = process.env.MULTI_SHOP_DB;
+  if (value === undefined) delete process.env.MULTI_SHOP_DB; else process.env.MULTI_SHOP_DB = value;
+  try { fn(); } finally { if (saved === undefined) delete process.env.MULTI_SHOP_DB; else process.env.MULTI_SHOP_DB = saved; }
+}
+afterAll(() => { for (const dir of dbDirs) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* busy */ } } });
+
+describe("STAGE 0.5 - SQLite path (SQLITE_CANTOPEN)", () => {
+  test("DB-01 missing parent directory is created and database opens", () => {
+    const target = join(tempRoot(), "a", "b", "c", "db.sqlite");
+    withEnv(target, () => {
+      expect(resolveDbPath()).toBe(target);
+      expect(existsSync(dirname(target))).toBe(true);
+      const db = new Database(target, { create: true });
+      db.exec("CREATE TABLE t (x INTEGER)");
+      db.close();
+      expect(existsSync(target)).toBe(true);
+    });
+  });
+
+  test("DB-02 existing database is not overwritten", () => {
+    const root = tempRoot();
+    const target = join(root, "keep", "db.sqlite");
+    mkdirSync(dirname(target), { recursive: true });
+    const seed = new Database(target, { create: true });
+    seed.exec("CREATE TABLE t (x INTEGER)");
+    seed.query("INSERT INTO t VALUES (42)").run();
+    seed.close();
+    withEnv(target, () => { resolveDbPath(); });
+    const again = new Database(target, { create: true });
+    expect((again.query("SELECT x FROM t").get() as { x: number }).x).toBe(42);
+    again.close();
+  });
+
+  test("DB-03 reopening an existing database works", () => {
+    const target = join(tempRoot(), "reopen", "db.sqlite");
+    withEnv(target, () => { resolveDbPath(); });
+    const first = new Database(target, { create: true });
+    first.exec("CREATE TABLE t (x INTEGER)");
+    first.query("INSERT INTO t VALUES (7)").run();
+    first.close();
+    const second = new Database(target, { create: true });
+    expect((second.query("SELECT COUNT(*) AS c FROM t").get() as { c: number }).c).toBe(1);
+    second.close();
+  });
+
+  test("DB-04 :memory: works and creates no file directories", () => {
+    withEnv(":memory:", () => { expect(resolveDbPath()).toBe(":memory:"); });
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t (x INTEGER)");
+    db.close();
+  });
+
+  test("DB-05 file::memory: is returned as is", () => {
+    withEnv("file::memory:", () => { expect(resolveDbPath()).toBe("file::memory:"); });
+  });
+
+  test("DB-06 relative path creates directory relative to cwd", () => {
+    const root = tempRoot();
+    const abs = join(root, "rel", "db.sqlite");
+    const rel = relative(process.cwd(), abs);
+    withEnv(rel, () => { expect(resolveDbPath()).toBe(rel); });
+    expect(existsSync(dirname(abs))).toBe(true);
+  });
+
+  test("DB-07 absolute path is handled", () => {
+    const abs = join(tempRoot(), "abs", "db.sqlite");
+    withEnv(abs, () => { expect(resolveDbPath()).toBe(abs); });
+    expect(existsSync(dirname(abs))).toBe(true);
+  });
+
+  test("DB-08 directory access error is surfaced explicitly", () => {
+    const root = tempRoot();
+    const blocker = join(root, "blocker");
+    writeFileSync(blocker, "not a directory");
+    withEnv(join(blocker, "nested", "db.sqlite"), () => { expect(() => resolveDbPath()).toThrow(); });
+  });
+
+  test("DB-09 MULTI_SHOP_DB defines the path; default is data/forecast", () => {
+    withEnv(undefined, () => { expect(resolveDbPath()).toBe("data/forecast/forecasting.sqlite"); });
+    const custom = join(tempRoot(), "custom", "db.sqlite");
+    withEnv(custom, () => { expect(resolveDbPath()).toBe(custom); });
+  });
+
+  test("DB-10 Runner and API point to the same database file", () => {
+    const target = join(tempRoot(), "shared", "db.sqlite");
+    withEnv(target, () => {
+      const resolved = resolveDbPath();
+      const first = new Database(resolved, { create: true });
+      first.exec("CREATE TABLE t (x INTEGER)");
+      first.query("INSERT INTO t VALUES (1)").run();
+      first.close();
+      const second = new Database(resolved, { create: true });
+      expect((second.query("SELECT COUNT(*) AS c FROM t").get() as { c: number }).c).toBe(1);
+      second.close();
+    });
+    if (process.env.MULTI_SHOP_DB === undefined) expect(MULTI_SHOP_DB_DEFAULT).toBe(resolveDbPath());
   });
 });

@@ -190,7 +190,7 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
 
 export const MULTI_SHOP_DB_DEFAULT = resolveDbPath();
 // SQLite не создаёт промежуточные директории: без mkdir путь вида data/forecast/... даёт SQLITE_CANTOPEN.
-function resolveDbPath(): string {
+export function resolveDbPath(): string {
   const raw = process.env.MULTI_SHOP_DB ?? "data/forecast/forecasting.sqlite";
   if (raw !== ":memory:" && !raw.startsWith("file::memory:")) {
     const dir = dirname(raw);
