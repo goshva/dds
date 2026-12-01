@@ -37,6 +37,10 @@ export interface JobMetricObservations {
   firstDate: string | null;
   lastDate: string | null;
   observationsCount: number;
+  /** Всего строк под фильтром без LIMIT: нужно для корректного truncated/nextFrom. */
+  totalObservations: number;
+  truncated: boolean;
+  nextFrom: string | null;
   observations: MetricObservationRow[];
   gaps: string[];
   quality: ShopMetricQualityCheck[];
@@ -84,6 +88,8 @@ export interface ShopMetricSeries {
   observationsCount: number;
   observations: MetricObservationRow[];
   jobFinishedAt: string | null;
+  truncated: boolean;
+  nextFrom: string | null;
   gaps: string[];
   quality: ShopMetricQualityCheck[];
 }

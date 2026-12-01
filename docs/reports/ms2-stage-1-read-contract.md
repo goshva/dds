@@ -198,7 +198,7 @@ SELECT check_name, status, details FROM extraction_quality WHERE run_id = ? ORDE
 
 ## 11. Commit SHA
 
-**Commit не создавался** (Git commit/push в этом этапе не выполнялись). Изменения находятся в рабочем дереве; базовый commit — `53af520d173501405f8bd7573e556a41908dbbb8`.
+Изменения Stage 1 закоммичены: **`3a195570b90d00bc58f855ff24a5d887e180cf6f`** (поверх базового `53af520d173501405f8bd7573e556a41908dbbb8`).
 
 ---
 

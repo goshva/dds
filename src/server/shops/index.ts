@@ -5,6 +5,7 @@ import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT, type AdapterOptions } fro
 import { createSavedMetricAdapter } from "./saved-metric-adapter";
 import { multiShopRoutes } from "./extraction-api";
 import { createShopLookupService, type ShopLookupService } from "./shop-lookup";
+import { readModelRoutes } from "./shop-read-model-api";
 
 export { MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
 export type { SourceAdapter } from "./jobs-runner";
@@ -38,7 +39,10 @@ export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; s
   const adapter = options.adapter ?? createDispatchAdapter();
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
-  return { routes: multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService() }), store };
+  // Read Model монтируется на тот же JobsStore, что Runner и jobs API: второго подключения к базе нет.
+  const routes = multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService() });
+  routes.route("/", readModelRoutes({ store }));
+  return { routes, store };
 }
 
 export function multiShopStore(dbPath: string = MULTI_SHOP_DB_DEFAULT): JobsStore {
