@@ -4,7 +4,8 @@ import { finalizeJobInDb, markFinalizationFailedInDb, type FailureMarkResult, ty
 import { deserializeSnapshot, serializeSnapshot, type JobConfigSnapshot } from "./job-snapshot";
 import { readMetricObservations, saveMetricObservations, verifyMetricObservations, type MetricObservation, type MetricVerifyExpectation, type MetricVerifyResult } from "./metric-observations";
 import { readJobMetricObservations, readShopMetricSeries } from "./shop-metric-read";
-import type { JobMetricObservationsQuery, JobMetricObservationsResult, ShopMetricSeriesQuery, ShopMetricSeriesResult } from "./shop-metric-read-types";
+import { readShopMetricSummary } from "./shop-metric-summary";
+import type { JobMetricObservationsQuery, JobMetricObservationsResult, ShopMetricSeriesQuery, ShopMetricSeriesResult, ShopMetricSummaryResult } from "./shop-metric-read-types";
 import { verifyStorageInDb } from "./jobs-storage-verify";
 import type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
 export type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
@@ -161,6 +162,10 @@ export class JobsStore {
   /** Stage 1: shop-scoped чтение последнего успешного Saved Metric задания магазина. */
   readShopMetricSeries(query: ShopMetricSeriesQuery): ShopMetricSeriesResult {
     return readShopMetricSeries(this.db, query);
+  }
+  /** Stage 2C: сводка всей серии выбранного запуска (COUNT/MIN/MAX + последняя запись). */
+  readShopMetricSummary(query: ShopMetricSeriesQuery): ShopMetricSummaryResult {
+    return readShopMetricSummary(this.db, query);
   }
 }
 function mapJob(row: Record<string, unknown>): JobRecord {

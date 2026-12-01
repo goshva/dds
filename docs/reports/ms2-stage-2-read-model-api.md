@@ -233,3 +233,59 @@ Read Model **не создаёт второе подключение** к баз
 ## Стоп
 
 Frontend, live-пилот и прогнозирование не запускались. Следующий этап назначается отдельно.
+
+---
+
+## 13. Обновление контракта (MS2-STAGE-2C)
+
+### 13.1 Количество наблюдений
+
+| Поле | Где | Смысл |
+|---|---|---|
+| `pageObservationsCount` | history | строк на текущей странице |
+| `observationsCount` | history | историческое имя, равно `pageObservationsCount` |
+| `totalObservations` | history | всего строк по полным фильтрам (`run_id` + `shop_no` + `metric_profile_id` + окно), не зависит от страницы |
+| `observationsCount` / `totalObservations` | overview | общее количество наблюдений **всей серии** выбранного запуска |
+
+### 13.2 Курсор продолжения
+
+`nextCursor` — base64url(JSON) с полями: `v` (версия формата), `runId`, `shopNo`, `metricProfileId`, `from`, `to`, `lastDate`, `lastId`.
+
+Валидация на сервере: курсор декодируется; проверяются версия, магазин, метрика, `runId`, совпадение `from`/`to` с параметрами запроса; `runId` повторно проверяется в БД (`shop_no`, `job_kind='saved_metric'`, `status='SUCCESS'`, snapshot содержит метрику). Позиция — keyset по `(date, id)`: `date > lastDate OR (date = lastDate AND id > lastId)`.
+
+Ошибки: `INVALID_CURSOR` (повреждённый/неполный) и `CURSOR_MISMATCH` (несовпадение магазина, метрики, `runId` или `to`) → **HTTP 400**. Данные курсора не считаются доверенными.
+
+### 13.3 Фиксация запуска
+
+Первый запрос выбирает последнее успешное задание. Каждый последующий использует `runId` из курсора (или явный `runId`), а не перевыбирает последнее успешное. Новый успешный extraction между страницами не переключает продолжение.
+
+### 13.4 Семантика gaps
+
+| Область | Правило |
+|---|---|
+| разрыв между страницами | `(previousLastDate, firstDate)` — по курсору |
+| внутри страницы | `[firstDate, lastDate + 1 день)` |
+| после последней даты | только при полном чтении (не `truncated`) и заданном `to` |
+| до первой записи первой страницы | **не** объявляются пропуском: граница покрытия источника не подтверждена |
+| непрочитанные из-за `LIMIT` дни | пропуском не объявляются |
+
+### 13.5 Quality Gate
+
+Приоритет: (1) известный FAIL (`mandatory_checks` присутствует и ≠ `PASS`, либо `verification = SQLITE_VERIFY_FAIL`) → `FAIL` даже при отсутствии второй проверки; (2) отсутствие проверки или неизвестный/неполный `verification` → `INCOMPLETE`; (3) `PASS` только при `mandatory_checks = PASS` и `verification = SQLITE_VERIFY_PASS`. При не-`PASS` overview и history не отдают фактические данные.
+
+### 13.6 Выбор успешного задания
+
+Фильтры `shop_no`, `job_kind='saved_metric'`, `status='SUCCESS'`; порядок `finished_at DESC, created_at DESC, rowid DESC`; чтение порциями по 50 внутри **одной read-транзакции** SQLite (согласованный снимок: смена статуса существующего задания другой connection не сдвигает `OFFSET`); остановка на первом валидном кандидате; валидность = snapshot десериализуется и содержит запрошенный `metricProfileId`.
+
+### 13.7 Примеры страниц
+
+**Первая страница** — `GET …/history?limit=3`:
+
+```json
+{ "status": "ok", "data": { "runId": "run-a", "pageObservationsCount": 3, "totalObservations": 7,
+  "truncated": true, "nextCursor": "<base64url>", "nextFrom": "2026-11-26", "gaps": [] } }
+```
+
+**Промежуточная** — `GET …/history?limit=3&cursor=<nextCursor>`: тот же `runId`, `gaps` включают разрыв между страницами, `truncated` = true.
+
+**Последняя** — тот же `cursor`: `truncated` = false, `nextCursor` = null, `gaps` включают только внутренние и (при `to`) замыкающие пропуски.

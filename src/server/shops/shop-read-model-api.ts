@@ -25,8 +25,8 @@ export function readModelRoutes(deps: ReadModelApiDeps): Hono {
     const shopNo = normalizeShopNo(context.req.param("shopNo"));
     if (shopNo === null) return context.json(notAvailable("INVALID_SHOPNO", SOURCE), 400);
 
-    const result = deps.store.readShopMetricSeries({ shopNo, metricProfileId: parsed.value.metricProfileId });
-    const quality = result.ok ? interpretQuality(result.series.quality) : { status: "INCOMPLETE" as QualityStatus, mandatoryChecks: null, verification: null };
+    const result = deps.store.readShopMetricSummary({ shopNo, metricProfileId: parsed.value.metricProfileId, runId: parsed.value.runId });
+    const quality = result.ok ? interpretQuality(result.summary.quality) : { status: "INCOMPLETE" as QualityStatus, mandatoryChecks: null, verification: null };
     let dataStatus: DataStatus;
     let historyStatus: HistoryStatus;
     let reason: string | null;
@@ -50,10 +50,10 @@ export function readModelRoutes(deps: ReadModelApiDeps): Hono {
       dataStatus,
       metricStatus: metricStatusOf(profile.semanticsStatus),
       historyStatus,
-      forecastStatus: result.ok ? forecastStatusOf(result.series) : "DISABLED",
+      forecastStatus: result.ok ? forecastStatusOf(result.summary) : "DISABLED",
       qualityStatus: quality.status,
-      runId: result.ok ? result.series.runId : null,
-      jobFinishedAt: result.ok ? result.series.jobFinishedAt : null,
+      runId: result.ok ? result.summary.runId : null,
+      jobFinishedAt: result.ok ? result.summary.jobFinishedAt : null,
       reason,
     }, SOURCE));
   });
@@ -66,43 +66,43 @@ export function readModelRoutes(deps: ReadModelApiDeps): Hono {
     const shopNo = normalizeShopNo(context.req.param("shopNo"));
     if (shopNo === null) return context.json(notAvailable("INVALID_SHOPNO", SOURCE), 400);
 
-    const result = deps.store.readShopMetricSeries({ shopNo, metricProfileId: parsed.value.metricProfileId });
+    // Сводка строится отдельным агрегатным запросом и не зависит от page limit.
+    const result = deps.store.readShopMetricSummary({ shopNo, metricProfileId: parsed.value.metricProfileId, runId: parsed.value.runId });
     if (!result.ok) return context.json(notAvailable(result.code, SOURCE));
-    const series = result.series;
-    const quality = interpretQuality(series.quality);
+    const summary = result.summary;
+    const quality = interpretQuality(summary.quality);
     if (quality.status !== "PASS") return context.json(notAvailable(reasonForQuality(quality.status) ?? "QUALITY_INCOMPLETE", SOURCE));
-    const last = series.observations[series.observations.length - 1] ?? null;
     const limitations: string[] = [];
-    if (series.semanticsStatus === "PROVISIONAL") limitations.push("metric semantics PROVISIONAL");
-    if (series.timezoneStatus !== "CONFIRMED") limitations.push(`timezone ${series.timezone ?? "unknown"} is ${series.timezoneStatus}`);
-    if (series.truncated) limitations.push("history truncated by limit");
+    if (summary.semanticsStatus === "PROVISIONAL") limitations.push("metric semantics PROVISIONAL");
+    if (summary.timezoneStatus !== "CONFIRMED") limitations.push(`timezone ${summary.timezone ?? "unknown"} is ${summary.timezoneStatus}`);
     return context.json(ok({
-      shopNo: series.shopNo,
-      runId: series.runId,
-      jobStatus: series.jobStatus,
-      jobKind: series.jobKind,
-      datasetId: series.datasetId,
-      metricProfileId: series.metricProfileId,
-      metricName: series.metricName,
-      unit: series.unit,
-      semanticsStatus: series.semanticsStatus,
-      canonicalOperation: series.canonicalOperation,
-      forecastEligible: series.forecastEligible,
-      timeField: series.timeField,
-      timeGrain: series.timeGrain,
-      timezone: series.timezone,
-      timezoneStatus: series.timezoneStatus,
-      configVersion: series.configVersion,
-      requestedFrom: series.requestedFrom,
-      requestedTo: series.requestedTo,
-      firstDate: series.firstDate,
-      lastDate: series.lastDate,
-      observationsCount: series.observationsCount,
-      lastObservation: last ? { date: last.date, value: last.value, unit: last.unit, sourceTsMs: last.sourceTsMs, dateSource: last.dateSource } : null,
+      shopNo: summary.shopNo,
+      runId: summary.runId,
+      jobStatus: summary.jobStatus,
+      jobKind: summary.jobKind,
+      datasetId: summary.datasetId,
+      metricProfileId: summary.metricProfileId,
+      metricName: summary.metricName,
+      unit: summary.unit,
+      semanticsStatus: summary.semanticsStatus,
+      canonicalOperation: summary.canonicalOperation,
+      forecastEligible: summary.forecastEligible,
+      timeField: summary.timeField,
+      timeGrain: summary.timeGrain,
+      timezone: summary.timezone,
+      timezoneStatus: summary.timezoneStatus,
+      configVersion: summary.configVersion,
+      requestedFrom: summary.requestedFrom,
+      requestedTo: summary.requestedTo,
+      firstDate: summary.firstDate,
+      lastDate: summary.lastDate,
+      observationsCount: summary.observationsCount,
+      totalObservations: summary.totalObservations,
+      lastObservation: summary.lastObservation,
       qualityStatus: quality.status,
-      quality: series.quality,
-      jobFinishedAt: series.jobFinishedAt,
-      provenance: { source: "shop_metric_observations", runId: series.runId, configVersion: series.configVersion, generatedAt: new Date().toISOString() },
+      quality: summary.quality,
+      jobFinishedAt: summary.jobFinishedAt,
+      provenance: { source: "shop_metric_observations", runId: summary.runId, configVersion: summary.configVersion, generatedAt: new Date().toISOString() },
       limitations,
     }, SOURCE));
   });
@@ -115,8 +115,19 @@ export function readModelRoutes(deps: ReadModelApiDeps): Hono {
     const shopNo = normalizeShopNo(context.req.param("shopNo"));
     if (shopNo === null) return context.json(notAvailable("INVALID_SHOPNO", SOURCE), 400);
 
-    const result = deps.store.readShopMetricSeries({ shopNo, metricProfileId: parsed.value.metricProfileId, from: parsed.value.from, to: parsed.value.to, limit: parsed.value.limit });
-    if (!result.ok) return context.json(notAvailable(result.code, SOURCE));
+    const result = deps.store.readShopMetricSeries({
+      shopNo,
+      metricProfileId: parsed.value.metricProfileId,
+      runId: parsed.value.runId,
+      cursor: parsed.value.cursor,
+      from: parsed.value.from,
+      to: parsed.value.to,
+      limit: parsed.value.limit,
+    });
+    if (!result.ok) {
+      const status = result.code === "INVALID_CURSOR" || result.code === "CURSOR_MISMATCH" ? 400 : 200;
+      return context.json(notAvailable(result.code, SOURCE), status);
+    }
     const series = result.series;
     const quality = interpretQuality(series.quality);
     if (quality.status !== "PASS") return context.json(notAvailable(reasonForQuality(quality.status) ?? "QUALITY_INCOMPLETE", SOURCE));
@@ -138,12 +149,15 @@ export function readModelRoutes(deps: ReadModelApiDeps): Hono {
       requestedFrom: series.requestedFrom,
       requestedTo: series.requestedTo,
       observationsCount: series.observationsCount,
+      pageObservationsCount: series.pageObservationsCount,
+      totalObservations: series.totalObservations,
       observations: series.observations,
       gaps: series.gaps,
       quality: series.quality,
       qualityStatus: quality.status,
       truncated: series.truncated,
       nextFrom: series.nextFrom,
+      nextCursor: series.nextCursor,
     }, SOURCE));
   });
 

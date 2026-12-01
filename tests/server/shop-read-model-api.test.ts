@@ -216,7 +216,7 @@ describe("MS2-STAGE-2 — overview endpoint", () => {
     seed(store, "job-ok", "7745");
     const { status, body } = await get(routes, OVERVIEW("7745"));
     expect(status).toBe(200);
-    expect(body.data.lastObservation).toEqual({ date: "2026-11-29", value: 1623, unit: "orders", sourceTsMs: Date.parse("2026-11-29T00:00:00Z"), dateSource: "chart_epoch_utc_midnight" });
+    expect(body.data.lastObservation).toEqual({ date: "2026-11-29", value: 1623, unit: "orders", metricProfileId: "qty_orders_delivered", semanticsStatus: "PROVISIONAL", sourceTsMs: Date.parse("2026-11-29T00:00:00Z"), dateSource: "chart_epoch_utc_midnight" });
     expect(body.data.observationsCount).toBe(7);
     expect(body.data.canonicalOperation).toBe("NONE");
     expect(body.data.forecastEligible).toBe(false);
@@ -346,6 +346,121 @@ describe("MS2-STAGE-2 — safety and compatibility", () => {
     expect((await get(routes, "/api/multi-shop/jobs/job-ok/results")).status).toBe(200);
     expect((await get(routes, "/api/multi-shop/jobs/unknown")).status).toBe(404);
     expect((await get(routes, STATUS("7745"))).status).toBe(200);
+    store.close();
+  });
+});
+
+describe("MS2-STAGE-2A - reviewer findings (API)", () => {
+  test("RM-23 history runId pin keeps pages on one run", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "run-a", "7745", { rows: observations(DATES, [1, 2, 3, 4, 5, 6, 7]), finishedAt: "2026-12-01T10:00:00.000Z" });
+    const page1 = await get(routes, HISTORY("7745", "?limit=3"));
+    expect(page1.body.data.runId).toBe("run-a");
+    seed(store, "run-b", "7745", { rows: observations(DATES, [101, 102, 103, 104, 105, 106, 107]), finishedAt: "2026-12-01T12:00:00.000Z" });
+    const pinned = await get(routes, HISTORY("7745", `?limit=3&from=${page1.body.data.nextFrom}&runId=run-a`));
+    expect(pinned.body.data.runId).toBe("run-a");
+    expect(pinned.body.data.observations.map((row: { value: number }) => row.value)).toEqual([4, 5, 6]);
+    const unpinned = await get(routes, HISTORY("7745", `?limit=3&from=${page1.body.data.nextFrom}`));
+    expect(unpinned.body.data.runId).toBe("run-b");
+    store.close();
+  });
+});
+
+function longSeries(count: number): MetricObservation[] {
+  const rows: MetricObservation[] = [];
+  const start = Date.parse("2000-01-01T00:00:00Z");
+  for (let index = 0; index < count; index++) {
+    const ms = start + index * 86_400_000;
+    rows.push({ date: new Date(ms).toISOString().slice(0, 10), tsMs: ms, metricProfileId: "qty_orders_delivered", value: index + 1, unit: "orders", semanticsStatus: "PROVISIONAL", dateSource: "chart_epoch_utc_midnight" });
+  }
+  return rows;
+}
+
+describe("MS2-STAGE-2C - read model hardening (API)", () => {
+  test("RM-24 cursor continuation spans three pages without duplicates and keeps runId", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "run-a", "7745", { rows: observations(DATES, [1, 2, 3, 4, 5, 6, 7]), finishedAt: "2026-12-01T10:00:00.000Z" });
+    const page1 = await get(routes, HISTORY("7745", "?limit=3"));
+    expect(page1.body.data.runId).toBe("run-a");
+    expect(page1.body.data.nextCursor).toBeTruthy();
+    seed(store, "run-b", "7745", { rows: observations(DATES, [101, 102, 103, 104, 105, 106, 107]), finishedAt: "2026-12-01T12:00:00.000Z" });
+    const page2 = await get(routes, HISTORY("7745", `?limit=3&cursor=${encodeURIComponent(page1.body.data.nextCursor)}`));
+    expect(page2.body.data.runId).toBe("run-a");
+    const page3 = await get(routes, HISTORY("7745", `?limit=3&cursor=${encodeURIComponent(page2.body.data.nextCursor)}`));
+    expect(page3.body.data.runId).toBe("run-a");
+    expect(page3.body.data.truncated).toBe(false);
+    expect(page3.body.data.nextCursor).toBeNull();
+    const dates = [...page1.body.data.observations, ...page2.body.data.observations, ...page3.body.data.observations].map((row: { date: string }) => row.date);
+    expect(dates).toEqual(DATES);
+    expect(new Set(dates).size).toBe(dates.length);
+    store.close();
+  });
+
+  test("RM-25 cursor mismatches and corruption are rejected with 400", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "run-7745", "7745");
+    seed(store, "run-9107", "9107", { rows: observations(DATES, [101, 102, 103, 104, 105, 106, 107]) });
+    const page = await get(routes, HISTORY("7745", "?limit=3"));
+    const cursor = encodeURIComponent(page.body.data.nextCursor);
+    expect((await get(routes, HISTORY("7745", `?limit=3&cursor=${cursor}&to=2026-12-05`))).status).toBe(400);
+    expect((await get(routes, HISTORY("9107", `?limit=3&cursor=${cursor}`))).body.meta.reason).toBe("CURSOR_MISMATCH");
+    expect((await get(routes, HISTORY("7745", "?limit=3&cursor=broken"))).body.meta.reason).toBe("INVALID_CURSOR");
+    store.close();
+  });
+
+  test("RM-26 overview returns the true last observation for a 6000-row history", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "job-big", "7745", { rows: longSeries(6000) });
+    const overview = await get(routes, OVERVIEW("7745"));
+    expect(overview.body.data.totalObservations).toBe(6000);
+    expect(overview.body.data.observationsCount).toBe(6000);
+    expect(overview.body.data.lastObservation.value).toBe(6000);
+    expect(overview.body.data.firstDate).toBe("2000-01-01");
+    expect(overview.body.data.lastDate).toBe(new Date(Date.parse("2000-01-01T00:00:00Z") + 5999 * 86_400_000).toISOString().slice(0, 10));
+    const history = await get(routes, HISTORY("7745"));
+    expect(history.body.data.pageObservationsCount).toBe(1000);
+    expect(history.body.data.totalObservations).toBe(6000);
+    expect(history.body.data.truncated).toBe(true);
+    store.close();
+  });
+
+  test("RM-27 overview returns null last value as null", async () => {
+    const { routes, store } = app(tempDb());
+    const rows = observations(DATES, [1, 2, 3, 4, 5, 6, null]);
+    seed(store, "job-null", "7745", { rows });
+    const overview = await get(routes, OVERVIEW("7745"));
+    expect(overview.body.data.lastObservation.value).toBeNull();
+    store.close();
+  });
+
+  test("RM-28 quality priority: mandatory FAIL without verification is FAIL", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "job-q", "7745", { quality: "none" });
+    store.saveQuality("job-q", [{ name: "mandatory_checks", status: "FAIL" }]);
+    const status = await get(routes, STATUS("7745"));
+    expect(status.body.data.qualityStatus).toBe("FAIL");
+    expect(status.body.data.reason).toBe("QUALITY_FAILED");
+    const history = await get(routes, HISTORY("7745"));
+    expect(history.body.status).toBe("not_available");
+    expect(history.body.meta.reason).toBe("QUALITY_FAILED");
+    store.close();
+  });
+
+  test("RM-29 quality priority: verification FAIL without mandatory is FAIL", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "job-q", "7745", { quality: "none" });
+    store.saveQuality("job-q", [{ name: "verification", status: "SQLITE_VERIFY_FAIL" }]);
+    const status = await get(routes, STATUS("7745"));
+    expect(status.body.data.qualityStatus).toBe("FAIL");
+    store.close();
+  });
+
+  test("RM-30 quality priority: unknown verification status is INCOMPLETE", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "job-q", "7745", { quality: "none" });
+    store.saveQuality("job-q", [{ name: "mandatory_checks", status: "PASS" }, { name: "verification", status: "VERIFICATION_INCOMPLETE" }]);
+    const status = await get(routes, STATUS("7745"));
+    expect(status.body.data.qualityStatus).toBe("INCOMPLETE");
     store.close();
   });
 });

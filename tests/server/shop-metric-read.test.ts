@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { JobsStore } from "../../src/server/shops/jobs-store";
+import { readShopMetricSeries } from "../../src/server/shops/shop-metric-read";
 import { createMultiShopApi } from "../../src/server/shops/index";
 import { getMetricProfile } from "../../src/server/shops/metric-profile";
 import { getActiveSourceProfile } from "../../src/server/shops/source-profile";
@@ -329,5 +331,312 @@ describe("MS2-STAGE-1 — integration: API handler, Runner and SQLite", () => {
     expect(viaReopened.series.runId).toBe(payload.data.id);
     expect(viaReopened.series.observations.map((row) => row.value)).toEqual(VALUES);
     reopened.close();
+  });
+});
+
+describe("MS2-STAGE-2A - read contract hardening", () => {
+  test("HARD-A1 more than 50 newer invalid-snapshot jobs do not hide an older valid run", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-valid", "7745", "SUCCESS", observations(), "2026-12-01T00:00:00.000Z");
+    for (let index = 0; index < 60; index++) {
+      savedMetricJob(store, `job-bad-snapshot-${index}`, "7745", "SUCCESS", observations(), `2026-12-01T01:${String(index).padStart(2, "0")}:00.000Z`, fakeSnapshot(["not_registered"]));
+    }
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok && result.series.runId).toBe("job-valid");
+    expect(result.ok && result.series.observationsCount).toBe(7);
+    store.close();
+  });
+
+  test("HARD-A2 more than 50 newer jobs without the required metric do not hide an older valid run", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-valid", "7745", "SUCCESS", observations(), "2026-12-01T00:00:00.000Z");
+    for (let index = 0; index < 60; index++) {
+      savedMetricJob(store, `job-other-metric-${index}`, "7745", "SUCCESS", observations(), `2026-12-01T02:${String(index).padStart(2, "0")}:00.000Z`, fakeSnapshot(["other_metric"]));
+    }
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok && result.series.runId).toBe("job-valid");
+    store.close();
+  });
+
+  test("HARD-A3 identical timestamps are resolved deterministically", () => {
+    const store = new JobsStore(tempDb());
+    const stamp = "2026-12-01T10:00:00.000Z";
+    savedMetricJob(store, "job-first", "7745", "SUCCESS", observations(DATES, [1, 2, 3, 4, 5, 6, 7]), stamp);
+    savedMetricJob(store, "job-second", "7745", "SUCCESS", observations(DATES, [11, 12, 13, 14, 15, 16, 17]), stamp);
+    const first = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    const second = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(first.ok && first.series.runId).toBe(second.ok && second.series.runId);
+    expect(first.ok && first.series.runId).toBe("job-second");
+    store.close();
+  });
+
+  test("HARD-A4 a newer unsuccessful run does not change the selected run", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745", "SUCCESS", observations(), "2026-12-01T10:00:00.000Z");
+    savedMetricJob(store, "job-failed", "7745", "FAILED", observations(DATES, [9, 9, 9, 9, 9, 9, 9]), "2026-12-01T23:00:00.000Z");
+    savedMetricJob(store, "job-partial", "7745", "PARTIAL", observations(DATES, [8, 8, 8, 8, 8, 8, 8]), "2026-12-01T23:30:00.000Z");
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok && result.series.runId).toBe("job-ok");
+    store.close();
+  });
+
+  test("HARD-A5 empty history returns JOB_NOT_FOUND", () => {
+    const store = new JobsStore(tempDb());
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" })).toEqual({ ok: false, code: "JOB_NOT_FOUND" });
+    store.close();
+  });
+
+  test("HARD-B1 full history without limit has no false gaps", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745");
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok && result.series.observationsCount).toBe(7);
+    expect(result.ok && result.series.truncated).toBe(false);
+    expect(result.ok && result.series.nextFrom).toBeNull();
+    expect(result.ok && result.series.gaps).toEqual([]);
+    store.close();
+  });
+
+  test("HARD-B2 exactly limit rows is not truncated", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745");
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 7 });
+    expect(result.ok && result.series.observationsCount).toBe(7);
+    expect(result.ok && result.series.truncated).toBe(false);
+    expect(result.ok && result.series.nextFrom).toBeNull();
+    store.close();
+  });
+
+  test("HARD-B3 limit+1 rows: truncated with nextFrom and no false gaps after the page", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745");
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 6 });
+    expect(result.ok && result.series.observationsCount).toBe(6);
+    expect(result.ok && result.series.truncated).toBe(true);
+    expect(result.ok && result.series.nextFrom).toBe("2026-11-29");
+    expect(result.ok && result.series.gaps).toEqual([]);
+    store.close();
+  });
+
+  test("HARD-B4 pages do not duplicate or lose dates", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745");
+    const first = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    const second = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: first.ok ? first.series.nextFrom : null, limit: 3 });
+    const third = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: second.ok ? second.series.nextFrom : null, limit: 3 });
+    const dates = [
+      ...(first.ok ? first.series.observations : []),
+      ...(second.ok ? second.series.observations : []),
+      ...(third.ok ? third.series.observations : []),
+    ].map((row) => row.date);
+    expect(dates).toEqual(DATES);
+    expect(new Set(dates).size).toBe(dates.length);
+    expect(third.ok && third.series.truncated).toBe(false);
+    store.close();
+  });
+
+  test("HARD-B5 real gap on a full read is not turned into false gaps by a page", () => {
+    const store = new JobsStore(tempDb());
+    const sparse = observations(["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27", "2026-11-28", "2026-11-29"], [1, 2, 3, 4, 5, 6]);
+    savedMetricJob(store, "job-ok", "7745", "SUCCESS", sparse);
+    const full = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(full.ok && full.series.gaps).toEqual(["2026-11-26"]);
+    const page = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    expect(page.ok && page.series.observations.map((row) => row.date)).toEqual(["2026-11-23", "2026-11-24", "2026-11-25"]);
+    expect(page.ok && page.series.gaps).toEqual([]);
+    store.close();
+  });
+
+  test("HARD-B6 boundaries and empty window", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745");
+    const boundary = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: "2026-11-23", to: "2026-11-24" });
+    expect(boundary.ok && boundary.series.observations.map((row) => row.date)).toEqual(["2026-11-23"]);
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: "2026-12-01", to: "2026-12-08" })).toEqual({ ok: false, code: "NO_DATA" });
+    store.close();
+  });
+});
+
+describe("MS2-STAGE-2A - reviewer findings", () => {
+  test("HARD-C1 runId pin prevents cross-page run switching", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745", "SUCCESS", observations(DATES, [1, 2, 3, 4, 5, 6, 7]), "2026-12-01T10:00:00.000Z");
+    const page1 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    expect(page1.ok && page1.series.runId).toBe("run-a");
+    const nextFrom = page1.ok ? page1.series.nextFrom : null;
+    savedMetricJob(store, "run-b", "7745", "SUCCESS", observations(DATES, [101, 102, 103, 104, 105, 106, 107]), "2026-12-01T12:00:00.000Z");
+    const pinned = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", runId: page1.ok ? page1.series.runId : null, from: nextFrom, limit: 3 });
+    expect(pinned.ok && pinned.series.runId).toBe("run-a");
+    expect(pinned.ok && pinned.series.observations.map((row) => row.value)).toEqual([4, 5, 6]);
+    store.close();
+  });
+
+  test("HARD-C2 without pinning a newer run is selected (hazard documented)", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745", "SUCCESS", observations(DATES, [1, 2, 3, 4, 5, 6, 7]), "2026-12-01T10:00:00.000Z");
+    const page1 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    const nextFrom = page1.ok ? page1.series.nextFrom : null;
+    savedMetricJob(store, "run-b", "7745", "SUCCESS", observations(DATES, [101, 102, 103, 104, 105, 106, 107]), "2026-12-01T12:00:00.000Z");
+    const unpinned = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: nextFrom, limit: 3 });
+    expect(unpinned.ok && unpinned.series.runId).toBe("run-b");
+    store.close();
+  });
+
+  test("HARD-C3 leading gaps are not declared on the first page (Stage 2C)", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-ok", "7745", "SUCCESS", observations(["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"], [1, 2, 3, 4, 5]));
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: "2026-11-23", to: "2026-11-30" });
+    expect(result.ok && result.series.truncated).toBe(false);
+    expect(result.ok && result.series.gaps).toEqual([]);
+    store.close();
+  });
+
+  test("HARD-C4 incomplete snapshot is skipped, not thrown", () => {
+    const store = new JobsStore(tempDb());
+    const partial = { configVersion: "ms2b2-partial" } as unknown as JobConfigSnapshot;
+    savedMetricJob(store, "job-partial-snapshot", "7745", "SUCCESS", observations(), "2026-12-01T10:00:00.000Z", partial);
+    savedMetricJob(store, "job-valid", "7745", "SUCCESS", observations(), "2026-12-01T00:00:00.000Z");
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok && result.series.runId).toBe("job-valid");
+    store.close();
+  });
+
+  test("HARD-C5 pinned runId that belongs to another shop is rejected", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-9107", "9107", "SUCCESS", observations(DATES, [101, 102, 103, 104, 105, 106, 107]));
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", runId: "run-9107" })).toEqual({ ok: false, code: "JOB_NOT_FOUND" });
+    store.close();
+  });
+});
+
+describe("MS2-STAGE-2A - round 2 findings", () => {
+  test("HARD-D1 long window reports all gaps (no silent truncation)", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "job-long", "7745", "SUCCESS", observations(["2000-01-01"], [1]));
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", from: "2000-01-01", to: "2020-01-01" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.series.truncated).toBe(false);
+    expect(result.series.gaps.length).toBe(7304);
+    expect(result.series.gaps[0]).toBe("2000-01-02");
+    expect(result.series.gaps[result.series.gaps.length - 1]).toBe("2019-12-31");
+    store.close();
+  });
+
+  test("HARD-D2 sparse snapshot yields null datasetId without crashing", () => {
+    const store = new JobsStore(tempDb());
+    const sparse = { configVersion: "ms2b2-sparse", metricProfileIds: ["qty_orders_delivered"] } as unknown as JobConfigSnapshot;
+    savedMetricJob(store, "job-sparse", "7745", "SUCCESS", observations(), new Date().toISOString(), sparse);
+    const result = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.series.datasetId).toBeNull();
+    expect(result.series.timezone).toBeNull();
+    expect(result.series.timezoneStatus).toBe("NOT_CONFIRMED");
+    expect(result.series.observationsCount).toBe(7);
+    store.close();
+  });
+});
+
+describe("MS2-STAGE-2C - cursor and snapshot consistency", () => {
+  test("S2C-1 cursor continuation keeps one run and does not duplicate dates", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745", "SUCCESS", observations(DATES, [1, 2, 3, 4, 5, 6, 7]), "2026-12-01T10:00:00.000Z");
+    const page1 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    expect(page1.ok && page1.series.runId).toBe("run-a");
+    expect(page1.ok && page1.series.truncated).toBe(true);
+    const cursor1 = page1.ok ? page1.series.nextCursor : null;
+    expect(cursor1).not.toBeNull();
+    savedMetricJob(store, "run-b", "7745", "SUCCESS", observations(DATES, [101, 102, 103, 104, 105, 106, 107]), "2026-12-01T12:00:00.000Z");
+    const page2 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: cursor1, limit: 3 });
+    expect(page2.ok && page2.series.runId).toBe("run-a");
+    expect(page2.ok && page2.series.observations.map((row) => row.value)).toEqual([4, 5, 6]);
+    const page3 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: page2.ok ? page2.series.nextCursor : null, limit: 3 });
+    expect(page3.ok && page3.series.observations.map((row) => row.value)).toEqual([7]);
+    expect(page3.ok && page3.series.truncated).toBe(false);
+    expect(page3.ok && page3.series.nextCursor).toBeNull();
+    const all = [
+      ...(page1.ok ? page1.series.observations : []),
+      ...(page2.ok ? page2.series.observations : []),
+      ...(page3.ok ? page3.series.observations : []),
+    ].map((row) => row.date);
+    expect(all).toEqual(DATES);
+    expect(new Set(all).size).toBe(all.length);
+    store.close();
+  });
+
+  test("S2C-2 cross-page gap is detected via cursor", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745", "SUCCESS", observations(["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-28", "2026-11-29"], [1, 2, 3, 4, 5]));
+    const page1 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    expect(page1.ok && page1.series.gaps).toEqual([]);
+    const page2 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: page1.ok ? page1.series.nextCursor : null, limit: 3 });
+    expect(page2.ok && page2.series.observations.map((row) => row.date)).toEqual(["2026-11-28", "2026-11-29"]);
+    expect(page2.ok && page2.series.gaps).toEqual(["2026-11-26", "2026-11-27"]);
+    store.close();
+  });
+
+  test("S2C-3 totalObservations does not depend on the page limit", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745");
+    const page = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 2 });
+    expect(page.ok && page.series.pageObservationsCount).toBe(2);
+    expect(page.ok && page.series.totalObservations).toBe(7);
+    expect(page.ok && page.series.observationsCount).toBe(2);
+    store.close();
+  });
+
+  test("S2C-4 cursor mismatches are rejected", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-7745", "7745");
+    savedMetricJob(store, "run-9107", "9107", "SUCCESS", observations(DATES, [101, 102, 103, 104, 105, 106, 107]));
+    const page = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 3 });
+    const cursor = page.ok ? page.series.nextCursor! : "";
+    expect(store.readShopMetricSeries({ shopNo: "9107", metricProfileId: "qty_orders_delivered", cursor })).toEqual({ ok: false, code: "CURSOR_MISMATCH" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: "not-a-cursor" })).toEqual({ ok: false, code: "INVALID_CURSOR" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor, to: "2026-12-05" })).toEqual({ ok: false, code: "CURSOR_MISMATCH" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor, runId: "run-9107" })).toEqual({ ok: false, code: "CURSOR_MISMATCH" });
+    store.close();
+  });
+
+  test("S2C-5 concurrent status change during the candidate scan does not skip a valid run", () => {
+    const path = tempDb();
+    const setup = new JobsStore(path);
+    for (let index = 0; index < 50; index++) {
+      savedMetricJob(setup, `inv-${index}`, "7745", "SUCCESS", observations(), `2026-12-01T01:${String(index).padStart(2, "0")}:00.000Z`, fakeSnapshot(["not_registered"]));
+    }
+    savedMetricJob(setup, "job-valid", "7745", "SUCCESS", observations(), "2026-12-01T00:00:00.000Z");
+    setup.close();
+
+    const reader = new Database(path);
+    reader.exec("PRAGMA journal_mode=WAL");
+    const writer = new Database(path);
+    let mutated = false;
+    let jobsQueries = 0;
+    const proxy = new Proxy(reader, {
+      get(target, property, receiver) {
+        if (property === "query") {
+          return (sql: string) => {
+            if (sql.includes("FROM extraction_jobs")) {
+              jobsQueries += 1;
+              if (jobsQueries === 2 && !mutated) {
+                mutated = true;
+                writer.query("UPDATE extraction_jobs SET status = 'FAILED' WHERE id = ?").run("inv-0");
+              }
+            }
+            return target.query(sql);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as unknown as Database;
+
+    const result = readShopMetricSeries(proxy, { shopNo: "7745", metricProfileId: "qty_orders_delivered" });
+    expect(mutated).toBe(true);
+    expect(result.ok && result.series.runId).toBe("job-valid");
+    expect(result.ok && result.series.observationsCount).toBe(7);
+    reader.close();
+    writer.close();
   });
 });
