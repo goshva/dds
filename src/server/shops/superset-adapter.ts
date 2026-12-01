@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { normalizeObservation } from "./jobs-schema";
 import { ChartApiError, callWithRetry, defaultTransport, type HttpTransport } from "./superset-http";
 import type { FetchResult, PageResult, PreflightInput, PreflightReport, SourceAdapter } from "./jobs-runner";
@@ -187,4 +189,12 @@ export function createSupersetAdapter(options: AdapterOptions = {}): SourceAdapt
 }
 
 export const MULTI_SHOP_DB_DEFAULT = resolveDbPath();
-function resolveDbPath(): string { return process.env.MULTI_SHOP_DB ?? "data/forecast/forecasting.sqlite"; }
+// SQLite не создаёт промежуточные директории: без mkdir путь вида data/forecast/... даёт SQLITE_CANTOPEN.
+function resolveDbPath(): string {
+  const raw = process.env.MULTI_SHOP_DB ?? "data/forecast/forecasting.sqlite";
+  if (raw !== ":memory:" && !raw.startsWith("file::memory:")) {
+    const dir = dirname(raw);
+    if (dir && dir !== "." && dir !== "/") mkdirSync(dir, { recursive: true });
+  }
+  return raw;
+}

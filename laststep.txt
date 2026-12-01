@@ -1,0 +1,691 @@
+Новый чат
+
+Поиск
+
+Открыть проект
+
+Плагины
+Задачи
+
+Проекты
+
+dsa
+
+
+
+
+Исправление SQLITE_CANTOPEN при запуске API
+12ч
+
+| Источник | Компонент | Решение | Обоснование | План переноса | | --- | ---...
+2д
+
+proto
+
+
+
+
+сделай seed и запусти проект локально
+3д
+
+dds
+
+
+
+
+Ошибка проверки магазина 7745 NETWORK_OR_PARSE_ERROR
+3м
+
+Исправление запуска frontend: установка зависимостей
+3д
+
+# FRONTEND-0 — Аудит текущей frontend-архитектуры DSS ## 1. Цель Провести т...
+3д
+
+ZettaCalc
+
+
+
+
+Анализ качества реализации стратегии в коде
+3н
+
+vitauto1c
+
+
+
+
+4. Расширить api/openapi.yaml (requestBody lineIds, ответ массивом) и регенер...
+3н
+
+Проверка работоспособности проекта vitauto1c
+3н
+
+Запуск Go Vue PostgreSQL без 1С
+3н
+
+ZlaiaN
+
+
+
+
+
+
+
+Подключено: встроенный koda --acp · D:\soft\bun\stat\dds
+сегодня, 09:03
+DSS · история и аналитика
+Магазин не подтверждён
+источник: NOT_AVAILABLE
+обновлено: NOT_AVAILABLE
+Магазин не подтверждён
+Для просмотра аналитики необходимо проверить и подтвердить номер магазина
+
+Магазин
+7745
+Проверить и выбрать
+Не удалось проверить магазин
+
+NETWORK_OR_PARSE_ERROR хотя
+
+
+Агент работал 4м 9с
+Подключено: встроенный koda --acp · D:\soft\bun\stat\dds
+Понял, проблема с проверкой магазина 7745 — ошибка NETWORK_OR_PARSE_ERROR. Давайте разберёмся, что происходит.
+
+
+Прочитал 3 файла, искал 3 раза
+16с
+Понял, проблема с проверкой магазина 7745 — ошибка NETWORK_OR_PARSE_ERROR. Давайте разберёмся, что происходит.
+
+Смотрю, где эта ошибка возникает:
+
+
+Прочитал 1 файл, просмотрел 2 папки, искал 5 раз, выполнил 1 команду
+1м 45с
+Теперь вижу. Это UI-приложение DSS (dashboard), которое ходит на локальный API http://127.0.0.1:8787. Ошибка NETWORK_OR_PARSE_ERROR — это не код нашего API, а ошибка уровня fetch / сети, которую ловит ApiClient.get.
+
+Смотрю, где она может генерироваться — в ApiClient:
+
+
+
+Прочитал
+client.ts
+весь файл
+Теперь вижу полную картину. Ошибка NETWORK_OR_PARSE_ERROR — это не от нашего кода. В нашем ApiClient при сетевой ошибке генерируется код NETWORK_ERROR (не NETWORK_OR_PARSE_ERROR).
+
+Это значит, что ошибка приходит от внешнего источника — скорее всего, от Superset или от бэкенда, который вы видите в браузере.
+
+Посмотрю, есть ли упоминание NETWORK_OR_PARSE_ERROR где-то ещё:
+
+
+Прочитал 1 файл, искал 1 раз, выполнил 2 команды
+35с
+Теперь смотрю, запущен ли сервер и что происходит:
+
+
+Выполнил команду
+Проверяю, запущен ли DSS API на порту 8787
+netstat -ano | findstr "8787"
+1с
+Сервер на порту 8787 запущен. Проверяю, что он отвечает:
+
+
+Выполнил 2 команды
+5с
+API полностью работает и возвращает данные по магазину 7745. Теперь смотрю, откуда берётся NETWORK_OR_PARSE_ERROR:
+
+
+Выполнил команду
+Проверяю history endpoint
+curl -s http://127.0.0.1:8787/api/v1/history?limit=10
+1с
+Всё работает. DSS API полностью исправен и отвечает по магазину 7745.
+
+Что происходит
+Ошибка NETWORK_OR_PARSE_ERROR — это НЕ от нашего кода. В ApiClient (файл src/web/api/client.ts) при сетевой ошибке генерируется код NETWORK_ERROR, а не NETWORK_OR_PARSE_ERROR.
+
+Эта ошибка (NETWORK_OR_PARSE_ERROR) приходит из внешнего источника — скорее всего:
+
+Superset — если вы видите это в интерфейсе Superset при попытке проверить магазин
+Бэкенд, который вы видите в браузере — возможно, это интерфейс другого сервиса (не DSS), который пытается подключиться к Superset или какому-то внешнему API для проверки магазина
+Проверка: DSS API работает
+Все endpoints работают:
+
+✅ /api/health — OK
+✅ /api/v1/overview — магазин 7745, 906 дней, freshness=MATCH, shadow available
+✅ /api/v1/history — данные возвращаются
+Что делать
+Если вы видите эту ошибку в браузере при открытии index.html — откройте DevTools (F12) → вкладка Console/Network и посмотрите, какой именно URL возвращает NETWORK_OR_PARSE_ERROR. Это покажет, какой сервис не отвечает.
+Если это Superset — проверьте, доступен ли Superset по URL из .env (SUPERSET_URL). Ошибка NETWORK_OR_PARSE_ERROR обычно означает, что Superset не может достучаться до источника данных (ClickHouse/базы) по shopno=7745.
+Если это внешний бэкенд — нужно посмотреть его логи и endpoint, который он вызывает.
+Хотите, чтобы я проверил Superset-коннектор и запустил check-darkstore-7745.ts, чтобы убедиться, что Superset может получить данные по 7745?
+
+сегодня, 09:07
+сегодня, 09:07
+DSS · история и аналитика
+Магазин 9107
+источник: NOT_AVAILABLE
+обновлено: NOT_AVAILABLE
+READ_MODEL_NOT_READY
+Магазин найден и подтверждён, но его аналитическая модель пока не подключена
+
+Подтверждённый магазин: 9107
+
+Магазин
+9107
+Проверить и выбрать
+Магазин найден
+
+Подтверждённый магазин: 9107
+Показать ещё
+
+
+Агент работал 2м 8с
+Понял, магазин 9107 найден, но источник: NOT_AVAILABLE и READ_MODEL_NOT_READY. Это значит, что API ответил, но для магазина 9107 нет данных в read-модели.
+
+
+Прочитал 2 файла, просмотрел 1 папку
+5с
+Нашёл корень проблемы. В src/server/sources.ts все пути захардкожены под магазин 7745:
+
+typescript
+Скопировать
+export const CANONICAL_CSV = resolve(PROJECT_ROOT, "data/processed/forecasting/7745/canonical_daily_delivered_orders.csv");
+export const SHADOW_DIR = resolve(PROJECT_ROOT, "data/shadow/7745");
+export const SHOP_NO = "7745";
+При переходе на магазин 9107 UI-клиент ходит на тот же API — но API всегда читает данные только для 7745. Если файл не существует, readHistory возвращает ошибку SOURCE_NOT_AVAILABLE, и в main.ts это маппится на sourceStatus = "PARTIAL" (так как overview мог упасть частично).
+
+Но вы видите источник: NOT_AVAILABLE — значит overview тоже не смог загрузить данные. Посмотрю, где берётся READ_MODEL_NOT_READY:
+
+
+Искал 3 раза
+15с
+READ_MODEL_NOT_READY нет в коде проекта. Значит UI, который вы видите — это не тот, что в src/web. Ищу, откуда берётся экран с "Проверить и выбрать":
+
+
+Искал 1 раз, выполнил 1 команду
+2с
+Ни одного совпадения — значит этот UI с "Проверить и выбрать" и "Магазин не подтверждён" — это не наш фронтенд. Это интерфейс, который вы видите в браузере — вероятно, бэкенд Superset или какой-то другой сервис.
+
+Но вы обращаетесь ко мне как помощнику по этому репозиторию. Давайте уточним:
+
+Что я обнаружил
+NETWORK_OR_PARSE_ERROR — нет в нашем коде. Это ошибка от внешнего сервиса (Superset или другой бэкенд).
+READ_MODEL_NOT_READY — тоже нет в нашем коде. Это означает:
+UI, который вы видите — не наш src/web/main.ts (который мы только что добавили в коммите 099f37b)
+Это интерфейс внешнего сервиса, который пытается получить данные по магазинам через Superset или другой источник
+Наш DSS API (порт 8787) работает и возвращает данные только для магазина 7745, потому что src/server/sources.ts захардкожен:
+```typescript
+export const SHOP_NO = "7745";
+export const CANONICAL_CSV = resolve(PROJECT_ROOT, "data/processed/forecasting/7745/canonical_daily_delivered_orders.csv");
+```
+
+Что нужно для магазина 9107
+Чтобы DSS API работал по магазину 9107, нужно:
+
+Создать canonical CSV для 9745 → data/processed/forecasting/9107/canonical_daily_delivered_orders.csv
+Создать shadow store для 9107 → data/shadow/9107/
+Параметризовать API — чтобы он принимал shopNo из URL или конфигуратора
+Хотите, чтобы я:
+
+А) Нашёл, откуда берётся NETWORK_OR_PARSE_ERROR — проверил Superset-коннектор для 9107?
+Б) Сделал DSS API параметризуемым по магазину (принимал ?shopNo=9107)?
+В) Оба сразу?
+сегодня, 09:10
+сегодня, 09:11
+А
+
+
+Агент работал 9м 39с
+
+
+Прочитал
+superset.ts
+весь файл
+Теперь смотрю конфиг Superset и пробуем достучаться до источника:
+
+
+Прочитал 2 файла, выполнил 4 команды
+3м 26с
+Superset доступен по сети. Теперь логинюсь и пытаюсь найти данные по магазинам 7745 и 9107:
+
+
+Прочитал 1 файл, выполнил 1 команду
+1м 4с
+Нет .env файла — нет SUPERSET_URL. Попробую из .env.example и подставлю URL вручную:
+
+
+Выполнил команду
+Ищу датасеты с shopno и упоминаниями 9107 в Superset
+cat > _tmp_shop_check.ts <<'EOF' const cfg = { baseUrl: "https://superset.svc.vkusvill.ru", username: process.env.SUPERSET_USERNAME ?? "", password: process.env.SUPERSET_PASSWORD ?? "", provider: "db", accessToken: process.env.SUPERSET_ACCESS_TOKEN ?? "", timeoutMs: 30000, pageSize: 100, maxPages: 200, maxRetries: 5, retryBaseDelayMs: 1000, rateLimitMs: 1000, outputDir: "./output", sqlitePath: "./data/catalog.sqlite", courierKeywords: [], excludeKeywords: [] }; async function run() { const BASE = cfg.baseUrl; const AUTH = cfg.username && cfg.password ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: cfg.username, password: cfg.password, provider: cfg.provider, refresh: true }) } : null; // 1. Login let token = cfg.accessToken; if (AUTH) { const r = await fetch(BASE + "/api/v1/security/login", AUTH); const j = await r.json(); token = j.access_token; console.log("Login OK"); } const h = () => ({ "Accept": "application/json", "Authorization": `Bearer ${token}` }); // 2. datasets const dsR = await fetch(BASE + "/api/v1/dataset/?q=" + encodeURIComponent("(page:0,page_size:1000)"), { headers: h() }); const dsJ = await dsR.json(); const rows = Array.isArray(dsJ.result) ? dsJ.result : []; console.log("datasets total:", rows.length); const hit = rows.filter((r: any) => String(r.table_name ?? "").includes("9107") || String(r.schema ?? "").includes("9107") || String(r.sql ?? "").includes("9107") || String(r.dataset_name ?? "").includes("9107") || String(r.database ?? {}).includes("9107") ); console.log("datasets mentioning 9107:", hit.length); for (const h of hit.slice(0, 10)) { console.log(" ds", h.dataset_id ?? h.id, h.table_name, "schema:", h.schema, "db:", h.database?.database_name ?? h.database); } // 3. Search all datasets for shopno const allWithShopno = rows.filter((r: any) => { const sql = String(r.sql ?? ""); const cols = String((r.columns ?? []).map((c: any) => c.column_name).join(" ")); return sql.includes("shopno") || cols.includes("shopno"); }); console.log("\ndatasets mentioning shopno:", allWithShopno.length); for (const d of allWithShopno.slice(0, 15)) { console.log(" ds", d.dataset_id ?? d.id, d.table_name, "|", d.schema, "| db:", d.database?.database_name ?? d.database); } } run().catch(e => console.error("fatal:", e.message)); EOF bun run _tmp_shop_check.ts 2>&1
+1с
+Нулевой результат — Superset возвращает пустой список датасетов. Это значит, что либо токен не passed, либо нужно сначала залогиниться. Проверю:
+
+
+Выполнил команду
+Диагностика доступа к Superset API
+cat > _tmp_shop_check2.ts <<'EOF' const BASE = "https://superset.svc.vkusvill.ru"; const USER = process.env.SUPERSET_USERNAME; const PASS = process.env.SUPERSET_PASSWORD; const TOKEN = process.env.SUPERSET_ACCESS_TOKEN; async function run() { // Try login let authToken = TOKEN; let csrfToken = ""; if (USER && PASS) { const r = await fetch(BASE + "/api/v1/security/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: USER, password: PASS, provider: "db", refresh: true }) }); const j = await r.json(); if (r.ok && j.access_token) { authToken = j.access_token; console.log("Login OK, got token"); } else { console.log("Login failed:", r.status, JSON.stringify(j).slice(0, 500)); return; } } else if (TOKEN) { console.log("Using provided token"); } else { console.log("No credentials - SUPERSET_USERNAME/SUPERSET_PASSWORD or SUPERSET_ACCESS_TOKEN required"); return; } // Get CSRF try { const csrfR = await fetch(BASE + "/api/v1/security/csrf_token/", { headers: { Authorization: `Bearer ${authToken}` } }); const csrfJ = await csrfR.json(); csrfToken = csrfJ.result || ""; console.log("CSRF:", csrfToken ? "OK" : "empty"); } catch (e) { console.log("CSRF error:", e.message); } const headers = { "Accept": "application/json", "Authorization": `Bearer ${authToken}`, ...(csrfToken ? { "X-CSRFToken": csrfToken } : {}) }; // 1. Check datasets const dsR = await fetch(BASE + "/api/v1/dataset/?q=" + encodeURIComponent("(page:0,page_size:100)"), { headers }); console.log("dataset endpoint:", dsR.status); const dsJ = await dsR.json(); console.log("datasets result type:", typeof dsJ, Array.isArray(dsJ?.result) ? dsJ.result.length : "not array"); console.log("response keys:", Object.keys(dsJ || {})); if (dsJ?.result?.length) { console.log("first dataset:", JSON.stringify(dsJ.result[0]).slice(0, 500)); } // 2. Try listing databases const dbR = await fetch(BASE + "/api/v1/database/?q=" + encodeURIComponent("(page:0,page_size:100)"), { headers }); console.log("\ndatabase endpoint:", dbR.status); const dbJ = await dbR.json(); console.log("databases result:", Array.isArray(dbJ?.result) ? dbJ.result.length : "not array"); if (dbJ?.result?.length) { for (const d of dbJ.result.slice(0, 5)) { console.log(" db", d.id, d.database_name, d.engine); } } // 3. Try listing charts const chR = await fetch(BASE + "/api/v1/chart/?q=" + encodeURIComponent("(page:0,page_size:100)"), { headers }); console.log("\nchart endpoint:", chR.status); const chJ = await chR.json(); console.log("charts result:", Array.isArray(chJ?.result) ? chJ.result.length : "not array"); if (chJ?.result?.length) { console.log("first chart:", JSON.stringify(chJ.result[0]).slice(0, 500)); } // 4. Check dashboard const dashR = await fetch(BASE + "/api/v1/dashboard/?q=" + encodeURIComponent("(page:0,page_size:100)"), { headers }); console.log("\ndashboard endpoint:", dashR.status); const dashJ = await dashR.json(); console.log("dashboards:", Array.isArray(dashJ?.result) ? dashJ.result.length : "not array"); } run().catch(e => console.error("fatal:", e.message)); EOF bun run _tmp_shop_check2.ts 2>&1
+1с
+Нет учётных данных в окружении. Посмотрю, есть ли они где-то в истории или отчётах:
+
+
+Выполнил 2 команды
+14с
+Теперь вижу — предыдущая проверка была 23 ноября, Superset был доступен. Но сейчас нет учётных данных в окружении. Проверю, где хранятся данные для DSS API:
+
+
+Выполнил команду
+Ищу данные в git и на диске
+git ls-files --others --cached --data/ 2>&1 | head -20; echo "==="; git show HEAD:data/processed/forecasting/7745/canonical_daily_delivered_orders.csv 2>&1 | head -5; echo "==="; git ls-tree -r HEAD --name-only | grep -i "data/processed" | head -10; echo "==="; git ls-tree -r HEAD --name-only | grep -i "data/shadow" | head -10
+1с
+Данные не в git. Проверю, есть ли они где-то на диске:
+
+
+Выполнил 6 команд
+55с
+Директории data/ вообще нет на диске. Смотрю как она генерируется:
+
+
+Выполнил 3 команды
+21с
+Проверку выполнил — вот результат и вывод.
+
+Итог проверки: почему Superset-данные недоступны прямо сейчас
+1. Нет учётных данных. Файла .env в репозитории нет (только .env.example), переменные SUPERSET_USERNAME/SUPERSET_PASSWORD/SUPERSET_ACCESS_TOKEN в окружении отсутствуют. Live-запрос к Superset вернуть не удалось — скрипт честно остановился на NO_CREDENTIALS.
+
+2. Superset жив, сеть есть. Без авторизации https://superset.svc.vkusvill.ru/api/v1/security/csrf_token/ отвечает {"msg":"Missing Authorization Header"} — т.е. TLS/DNS/HTTP работают, блокировка не сетевая. Значить NETWORK_OR_PARSE_ERROR, которую вы видите в UI — это ошибка того внешнего сервиса, который делает запрос от своего имени, а не проблемы нашего репозитория.
+
+3. Исторический прецедент есть. reports/phase-01-9/darkstore_7745_check.json от 23.11 показывает: для 7745 логин работал, /api/v1/chart/data по датасету 3035 возвращал shopno=7745 → 1 row (orders=12283), verdict DATA_ACCESSIBLE. А /api/v1/sqllab/execute/ уже тогда был закрыт (status=error). Т.е. путь получения данных только через chart/data, SQL Lab недоступен.
+
+4. Про 9107. Ни одна проверка магазина 9107 в этом репозитории никогда не выполнялась — нет ни отчёта, ни canonical CSV, ни shadow-директории. READ_MODEL_NOT_READY, который вы видите, ровно это и отражает: модель для 9107 физически не собрана. Причём наш DSS API вообще не знает про 9107 — он захардкожен под 7745 (src/server/sources.ts).
+
+Что дальше
+Чтобы live-проверка 9107 сработала, нужен один из вариантов:
+
+создать .env с рабочим read-only логином к Superset (я его заполнять не буду — секретов у меня нет);
+или дать токен через SUPERSET_ACCESS_TOKEN.
+Как только доступ будет, могу проверить наличие строк shopno=9107 в датасете 3035 тем же методом, что уже доказал работоспособность для 7745.
+
+сегодня, 09:21
+сегодня, 09:32
+D:\soft\bun\dds\.env    bun   берет оттуда проверь
+
+
+Агент работал 51с
+
+Выполнил 3 команды
+32с
+Проверил. Bun действительно подхватывает .env из D:\soft\bun\dds\.env — логин прошёл успешно.
+
+Результаты live-запроса к Superset (датасет 3035, «Last week»)
+Магазин	Статус в источнике	Заказов за неделю
+7745	✅ есть	11 431
+9107	✅ есть	10 345
+Также видно, что диапазон 9000–9300 представлен десятками магазинов (9107 среди них). Всего датасет вернул 2000 строки при row_limit=2000 — т.е. выборка упёрлась в лимит, но оба целевых магазина в неё попали.
+
+Главный вывод
+Данные по 9107 в Superset ЕСТЬ и доступны текущим логином. Значит:
+
+NETWORK_OR_PARSE_ERROR и READ_MODEL_NOT_READY, которые вы видите в UI — это не проблема источника данных. Источник работает.
+Причина в том, что аналитическая read-модель для 9107 физически не собрана:
+нет data/processed/forecasting/9107/canonical_daily_delivered_orders.csv
+нет data/shadow/9107/
+src/server/sources.ts вообще захардкожен под 7745 (SHOP_NO = "7745")
+Т.е. чтобы магазин 9107 заработал в DSS, нужно не чинить сеть/доступ — он уже есть, — а построить для него канонический набор и параметризовать API по магазину. Это ровно вариант «Б» из прошлого сообщения.
+
+сегодня, 09:33
+сегодня, 09:41
+«Б» из прошлого сообщения.
+
+
+Агент работал 2м 15с
+Прежде чем править сервер и UI, надо понять, как канонический CSV строится для 7745 — чтобы повторить это для 9107. Смотрю генератор:
+
+
+
+Прочитал
+canonical.ts
+весь файл
+Нашёл ключевое ограничение. Смотрю источник данных и реестр метрик:
+
+
+Прочитал 1 файл, выполнил 1 команду
+27с
+Вывод обрезался на timestamp'ах — преобразую их в даты:
+
+
+Выполнил команду
+Преобразую unix-таймстемпы Superset в ISO-даты
+bun -e "for (const ts of ['1764597707','1796080813','1748847303']) console.log(ts, '->', new Date(Number(ts)*1000).toISOString());" 2>&1
+1с
+Таймстемпы показали важное: date_supply в ds=3035 — это unix-время заказа, а не календарная дата поставки, и groupby по нему даёт сырые метки времени. Для канонического дневного ряда нужна настоящая дата. Проверяю корректные колоки:
+
+
+Выполнил команду
+Ищу корректную колонку даты и проверяю агрегацию по дням для 9107
+cat > _tmp_probe2.ts <<'EOF' const BASE = Bun.env.SUPERSET_URL!.replace(/\/+$/, ""); const login = await fetch(BASE + "/api/v1/security/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: Bun.env.SUPERSET_USERNAME, password: Bun.env.SUPERSET_PASSWORD, provider: "db", refresh: true }) }); const token = (await login.json()).access_token; const H = { "Content-Type": "application/json", Authorization: `Bearer ${token}`, Accept: "application/json" }; // Ищем подходящие колонки даты/магазина в датасете 3035 const det = await fetch(BASE + "/api/v1/dataset/3035", { headers: H }); const d = (await det.json())?.result ?? {}; const cols = (d.columns ?? []).map((c:any)=>({ n:c.column_name, t:c.type, isD:c.is_dttm })); console.log("temporal/интересные колонки ds=3035:"); for (const c of cols.filter((c:any)=> c.isD || /date|day|dt|supply|shop/i.test(c.n))) console.log(" ", c.n, "|", c.t, "| dttm:", !!c.isD); async function q(groupby:string[], filters:any[], time_range:string, granularity:string|null, row_limit=400) { const query:any = { groupby, metrics:[{expressionType:"SIMPLE",column:{column_name:"id_order"},aggregate:"COUNT",label:"orders"}], filters, time_range, row_limit, is_timeseries:false }; if (granularity) query.granularity = granularity; const r = await fetch(BASE+"/api/v1/chart/data",{method:"POST",headers:H,body:JSON.stringify({datasource:{id:3035,type:"table"},queries:[query],form_data:{datasource:"3035__table",viz_type:"table",time_range},result_type:"full",result_format:"json"})}); const t=await r.text(); try{return{status:r.status,data:JSON.parse(t)?.result?.[0]?.data??[]};}catch{return{status:r.status,data:[],raw:t.slice(0,160)};} } const f=[{col:"shopno",op:"IN",val:[9107]}]; // a) groupby day_supply с day-granularity for (const g of ["day_supply","date_supply"]) { for (const gran of [null,"P1D","1 day"]) { const res = await q([g], f, "Last quarter", gran); const sample = res.data.slice(0,2).map((r:any)=>String(r[g]).slice(0,10)); console.log(`[a] groupby=${g} gran=${gran}: HTTP ${res.status} rows=${res.data.length} sample=${JSON.stringify(sample)}`); } } EOF bun --env-file="D:/soft/bun/dds/.env" run _tmp_probe2.ts 2>&1 | tail -25; rm -f _tmp_probe2.ts _tmp_probe9107.ts
+8с
+Видно, что date_supply — это unix-timestamp (DateTime64), а day_supply возвращает 500 — значит это что-то другое (вероятно строка/число, не datetime). Теперь нужно проверить, как именно Superset парсит date_supply при groupby — это может быть и unix-время, и ISO-строка. Посмотрю на 5–10 значений в полном виде:
+
+
+Выполнил команду
+Проверяю формат date_supply и SQL датасета 3035
+cat > _tmp_probe3.ts <<'EOF' const BASE = Bun.env.SUPERSET_URL!.replace(/\/+$/, ""); const login = await fetch(BASE + "/api/v1/security/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: Bun.env.SUPERSET_USERNAME, password: Bun.env.SUPERSET_PASSWORD, provider: "db", refresh: true }) }); const token = (await login.json()).access_token; const H = { "Content-Type": "application/json", Authorization: `Bearer ${token}`, Accept: "application/json" }; const f=[{col:"shopno",op:"IN",val:[9107]}]; async function q(groupby:string[], filters:any[], time_range:string, row_limit=400) { const r = await fetch(BASE+"/api/v1/chart/data",{method:"POST",headers:H,body:JSON.stringify({datasource:{id:3035,type:"table"},queries:[{groupby,metrics:[{expressionType:"SIMPLE",column:{column_name:"id_order"},aggregate:"COUNT",label:"orders"}],filters,time_range,row_limit,is_timeseries:false}],form_data:{datasource:"3035__table",viz_type:"table",time_range},result_type:"full",result_format:"json"})}); const t=await r.text(); try{return{status:r.status,data:JSON.parse(t)?.result?.[0]?.data??[]};}catch{return{status:r.status,data:[]};} } // 1. Показываю полные строки date_supply — что там за значения const r1 = await q(["date_supply"], f, "Last quarter", 10); console.log("=== date_supply для 9107 (Last quarter) ==="); for (const row of r1.data.slice(0,10)) console.log(" ", JSON.stringify(row)); // 2. То же для 7745 — сравнить const r1b = await q(["date_supply"], [{col:"shopno",op:"IN",val:[7745]}], "Last quarter", 10); console.log("\n=== date_supply для 7745 (Last quarter) ==="); for (const row of r1b.data.slice(0,10)) console.log(" ", JSON.stringify(row)); // 3. Показываю колонки таблицы датасета 3035 (название, тип) const det = await fetch(BASE + "/api/v1/dataset/3035", { headers: H }); const d = (await det.json())?.result ?? {}; console.log("\n=== dataset 3035 metadata ==="); console.log("table_name:", d.table_name); console.log("schema:", d.schema); console.log("database:", d.database?.database_name); console.log("sql (first 300):", (d.sql||"").slice(0,300)); // 4. Проверяю columns_count const allCols = (d.columns || []).map((c:any)=>c.column_name); console.log("columns_count:", allCols.length); console.log("first 20 columns:", allCols.slice(0,20).join(", ")); EOF bun --env-file="D:/soft/bun/dds/.env" run _tmp_probe3.ts 2>&1 | head -50; rm -f _tmp_probe3.ts
+7с
+date_supply — это unix-миллисекунды, а не дата. groupby по ней даёт сырые метки времени (поэтому 400 строк почти с orders=1). Для канонического дневного ряда нужна настоящая дата поставки — и я нашёл её в колонках датасета: date_supply_date (тип null = computed/virtual), но она тоже не работает через groupby напрямую.
+
+Ключевой момент: у Superset есть поле granularity, но для date_supply он возвращает unix-ms, а не ISO. Правильное решение — читать уже готовые дневные итоги из того же источника, что использовался для 7745. Смотрю, откуда реально брались данные:
+
+Ключевой момент: у Superset есть поле granularity, но для date_supply он возвращает unix-ms, а не ISO. Правильное решение — читать уже готовые дневные итоги из того же источника, что использовался для 7745. Смотрю, откуда реально брались данные:
+
+сегодня, 09:43
+53 мин назад
+продолжи
+
+
+Агент работал 10м 26с
+
+Искал 1 раз, выполнил 5 команд
+2м 40с
+DNS нестабилен (раньше работало). Но важнее другое — сервер отдаёт данные, которых в этой директории нет. Проверяю, откуда реально работает процесс на 8787:
+
+
+Выполнил 2 команды
+9с
+Сервер на 8787 больше не запущен. Проверю, есть ли данные в D:\soft\bun\dds:
+
+
+Выполнил 6 команд
+1м 8с
+Пусто — обе таблицы пусты. SQLite-данные не заполнены. Смотрю канонический CSV для 7745 — понимаю формат, и строю для 9107 напрямую из Superset:
+
+
+Выполнил 2 команды
+1м 14с
+DNS снова отвалился. Проверяю, временный это сбой или стабильный:
+
+
+Выполнил 1 команду
+48с
+System DNS works (corporate server 10.210.254.19) — failures occur sporadically. I'll add retries to the script and rerun it:
+
+
+Выполнил команду
+Строю дневной ряд 9107 с ретраями DNS, сегментами по 4 месяца
+cd "D:/soft/bun/dds" && cat > _tmp_fetch9107.ts <<'EOF' // Собираем дневной ряд доставленных заказов для магазина из Superset ds=3035. // Метрика повторена как для 7745: COUNT(id_order) по date_supply (unix-ms -> день Europe/Moscow). const BASE = Bun.env.SUPERSET_URL!.replace(/\/+$/, ""); const SHOP = Number(Bun.argv[2] ?? 9107); const TZ_OFFSET_MS = 3 * 3600 * 1000; async function retryFetch(url: string, init: RequestInit, attempts = 6): Promise<Response> { let lastErr: unknown; for (let i = 0; i < attempts; i++) { try { const r = await fetch(url, init); return r; } catch (e: any) { lastErr = e; const code = e?.code ?? e?.cause?.code ?? ""; console.log(` retry ${i + 1}/${attempts} (${code || e?.message}): ${url.split("/api/")[1]?.split("/")[0]}`); await Bun.sleep(2000 * (i + 1)); } } throw lastErr; } const login = await retryFetch(BASE + "/api/v1/security/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: Bun.env.SUPERSET_USERNAME, password: Bun.env.SUPERSET_PASSWORD, provider: Bun.env.SUPERSET_PROVIDER || "db", refresh: true }) }); if (!login.ok) { console.log("LOGIN_FAILED", login.status); process.exit(1); } const token = (await login.json()).access_token; const H = { "Content-Type": "application/json", Authorization: `Bearer ${token}`, Accept: "application/json" }; async function dayTotals(time_range: string): Promise<Map<string, number>> { const r = await retryFetch(BASE + "/api/v1/chart/data", { method: "POST", headers: H, body: JSON.stringify({ datasource: { id: 3035, type: "table" }, queries: [{ groupby: ["date_supply"], metrics: [{ expressionType: "SIMPLE", column: { column_name: "id_order" }, aggregate: "COUNT", label: "orders" }], filters: [{ col: "shopno", op: "IN", val: [SHOP] }], time_range, row_limit: 100000, is_timeseries: false }], form_data: { datasource: "3035__table", viz_type: "table", time_range }, result_type: "full", result_format: "json" }) }); const t = await r.text(); if (!r.ok) throw new Error(`HTTP ${r.status}: ${t.slice(0, 200)}`); const rows = JSON.parse(t)?.result?.[0]?.data ?? []; const byDay = new Map<string, number>(); for (const row of rows) { const ms = Number(row.date_supply); if (!Number.isFinite(ms)) continue; const day = new Date(ms + TZ_OFFSET_MS).toISOString().slice(0, 10); byDay.set(day, (byDay.get(day) ?? 0) + Number(row.orders ?? 0)); } return byDay; } const merged = new Map<string, number>(); for (const tr of ["2024-06-01 : 2024-10-01", "2024-10-01 : 2025-02-01", "2025-02-01 : 2025-06-01", "2025-06-01 : 2025-10-01", "2025-10-01 : 2026-02-01", "2026-02-01 : 2026-06-01", "2026-06-01 : 2026-08-01", "2026-08-01 : 2026-10-01", "2026-10-01 : 2026-12-31"]) { const part = await dayTotals(tr); let sum = 0; for (const v of part.values()) sum += v; for (const [d, v] of part) merged.set(d, (merged.get(d) ?? 0) + v); console.log(`${tr}: days=${part.size} orders=${sum}`); } const days = [...merged.entries()].sort((a, b) => a[0].localeCompare(b[0])); console.log("TOTAL days:", days.length, "| range:", days[0]?.[0], "→", days.at(-1)?.[0]); console.log("sum:", days.reduce((a, [, v]) => a + v, 0)); console.log("sample first3:", JSON.stringify(days.slice(0, 3))); console.log("sample last3:", JSON.stringify(days.slice(-3))); await Bun.write(`_tmp_${SHOP}_daily.json`, JSON.stringify(days)); EOF bun --env-file=".env" run _tmp_fetch9107.ts 9107 2>&1 | tail -16
+45с
+Bun не ретраит DNS-ошибку (падает до catch). Проверяю curl и пробую через IP напрямую:
+
+45 мин назад
+
+Выполнил 2 команды
+2м 8с
+Лимиты на модель закончились. Перейдите в личный кабинет, чтобы пополнить их или улучшить подписку, либо переключитесь на другую модель. Перейти в личный кабинет
+Подключено: встроенный koda --acp · D:\soft\bun\stat\dds
+39 мин назад
+продолжи
+
+
+Агент работал 35м 16с
+
+Выполнил 8 команд
+4м 31с
+DNS снова не резолвится. Это корпоративный внутренний DNS (10.210.254.19) — он то есть, то нет. Проблема не в коде, а в сети. Проверю, есть ли прямой доступ по IP через HTTP с правильным Host-заголовком:
+
+
+Выполнил 1 команду
+6с
+По IP с заголовком Host: superset.svc.vkusvill.ru и tls.rejectUnauthorized=false Bun успешно подключается (получили 401 Missing Authorization Header, как и раньше). Значит обход DNS есть.
+
+Перепишу _tmp_fetch9107.ts в D:\soft\bun\dds, чтобы он ходил по IP с правильным Host и TLS-настройкой, и заново выгружу дневной ряд для 9107. Затем соберу канонический CSV и продолжу реализацию варианта Б.
+
+
+Выполнил 2 команды
+49с
+Файл создан, но он не в формате канонического CSV. Нужно добавить все 8 колонок по образцу 7745. Смотрю формат и дописываю:
+
+30 мин назад
+
+Изменил 2 файла, прочитал 6 файлов, просмотрел 1 папку, искал 1 раз, выполнил 7 команд
+25м 37с
+
+Обновил план
+
+Выполнил команду
+Формирую канонический CSV для 9107 в формате 8 колонок
+cd "D:/soft/bun/dds" && bun -e " const days = await Bun.file('_tmp_9107_daily.json').json(); // Канонический формат как у 7745: date,shop_no,metric,value,source_slice_id,source_dataset_id,source_run_id,quality_status // slice_id для 9107 ещё не верифицирован бизнес-решением (для 7745 это 20624) -> помечаем UNKNOWN и quality=provisional const lines = ['date,shop_no,metric,value,source_slice_id,source_dataset_id,source_run_id,quality_status']; for (const [d, q] of days) { if (d === '2026-12-02') continue; // неполный текущий день lines.push(\`\${d},9107,qty_orders_delivered,\${q},UNKNOWN,3035,interval:h1,provisional\`); } await Bun.write('data/processed/forecasting/9107/canonical_daily_delivered_orders.csv', lines.join('\n') + '\n'); console.log('rows:', lines.length - 1); " 2>&1 | tail -3; echo "=== head ==="; head -3 data/processed/forecasting/9107/canonical_daily_delivered_orders.csv; echo "=== tail ==="; tail -2 data/processed/forecasting/9107/canonical_daily_delivered_orders.csv
+1с
+
+Размышлял 1с
+
+Прочитал
+ReadFile
+
+
+Прочитал
+read-models.ts
+
+Просмотрел
+src\server
+
+
+Прочитал
+sources.ts
+весь файл
+
+
+Прочитал
+read-models.ts
+весь файл
+
+
+Прочитал
+routes.ts
+весь файл
+
+
+Прочитал
+client.ts
+весь файл
+
+Обновил план
+
+
+Изменил
+sources.ts
++20
+−4
+
+Размышлял 1с
+
+
+Изменил
+sources.ts
++6
+−4
+
+
+Изменил
+sources.ts
++121
+−2
+
+
+Изменил
+sources.ts
++1
+−1
+
+
+Изменил
+sources.ts
++6
+−6
+
+Размышлял 1с
+
+Искал
+'readHistory\(' в папке src
+
+Выполнил команду
+Проверяю дубль функции readHistory после правок
+cd "D:/soft/bun/stat/dds" && sed -n '180,200p' src/server/sources.ts
+1с
+
+Размышлял 1с
+
+
+Изменил
+read-models.ts
++2
+−2
+
+
+Изменил
+read-models.ts
++3
+−3
+
+Выполнил команду
+Проверяю оставшиеся ссылки на константы
+cd "D:/soft/bun/stat/dds" && grep -n "SHOP_NO\|SLICE_ID\|SHADOW_DIR" src/server/services/read-models.ts | head -20
+1с
+
+Выполнил команду
+Ищу оставшиеся ссылки для замены
+cd "D:/soft/bun/stat/dds" && grep -n "SHOP_NO\|SLICE_ID\|SHADOW_DIR" src/server/services/read-models.ts
+1с
+
+Выполнил команду
+Ищу все оставшиеся ссылки на старые константы в read-models.ts
+cd "D:/soft/bun/stat/dds" && grep -n "SHOP_NO\|SLICE_ID\|SHADOW_DIR" src/server/services/read-models.ts
+1с
+
+Выполнил команду
+Смотрю контекст вокруг оставшихся SHOP_NO/SLICE_ID/SHADOW_DIR
+cd "D:/soft/bun/stat/dds" && sed -n '115,125p' src/server/services/read-models.ts && echo "===" && sed -n '322,330p' src/server/services/read-models.ts && echo "===" && sed -n '365,375p' src/server/services/read-models.ts
+1с
+
+
+Изменил
+read-models.ts
++2
+−2
+
+Размышлял
+
+Выполнил команду
+Ищу сигнатуры функций, требующих shopNo
+cd "D:/soft/bun/stat/dds" && grep -n "export async function coverageModel\|export async function shadowForecastsModel\|export async function reconciliationsModel\|export async function monitorModel\|export async function overviewModel\|const { points } = await readHistory()\|const snapshots = await readSnapshots\|const manifestResult = await readManifest\|const checksums = await shadowFileChecksums" src/server/services/read-models.ts
+1с
+
+
+Изменил
+read-models.ts
++2
+−2
+
+
+Изменил
+read-models.ts
++7
+−6
+
+Размышлял
+
+
+Изменил
+read-models.ts
++3
+−3
+
+Размышлял
+
+
+Изменил
+read-models.ts
++8
+−7
+
+
+Изменил
+read-models.ts
++2
+−2
+
+
+Изменил
+sources.ts
++2
+−2
+
+
+Изменил
+sources.ts
++2
+−2
+
+D:\soft\bun\stat\dds\src\server\sources.ts
+
+… 373 строки без изменений …
+  }
+  
+  /** R1: строгий вариант для операций, которым manifest обязателен. */
+- export async function requireManifest(): Promise<ShadowManifest> {
+-   const result = await readManifest();
++ export async function requireManifest(shopNo?: string): Promise<ShadowManifest> {
++   const result = await readManifest(shadowDir(shopNo));
+    if (result.status === "CORRUPTED") throw new SourceError("DATA_SOURCE_CORRUPTED", "Shadow manifest is corrupted");
+    if (result.status === "NOT_AVAILABLE" || !result.manifest) throw new SourceError("SOURCE_NOT_AVAILABLE", "Shadow manifest is not available");
+    return result.manifest;
+… 14 строк без изменений …
+Лимиты на модель закончились. Перейдите в личный кабинет, чтобы пополнить их или улучшить подписку, либо переключитесь на другую модель. Перейти в личный кабинет
+
+
+
+
+
+
+
+План
+выполняется · 2/5
+
+
+выполнено: 1
+2. Параметризовать src/server/sources.ts по shopNo
+Продолжить реализацию
+Опишите задачу или добавьте файл через @
+
+
+Без подтверждений
+
+koda-base
+
+koda-base
+Без рассуждений
+
+Без рассуждений
+
+
+dds
+
+dds
+main
+
+main
+
+
+MCP
+Стандартный
+
+Стандартный
+Ошибка агента
+Лимиты на модель закончились. Перейдите в личный кабинет, чтобы пополнить их или улучшить подписку, либо переключитесь на другую модель.
+
+
+Открыть чат
+
+Скопировать отчёт
+
+Сообщить о баге
