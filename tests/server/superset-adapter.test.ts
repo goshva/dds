@@ -1,4 +1,4 @@
-﻿import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -210,7 +210,7 @@ describe("STAGE 0.5 - SQLite path (SQLITE_CANTOPEN)", () => {
     withEnv(custom, () => { expect(resolveDbPath()).toBe(custom); });
   });
 
-  test("DB-10 Runner and API point to the same database file", () => {
+  test("DB-10 resolved path is stable and reopens the same file", () => {
     const target = join(tempRoot(), "shared", "db.sqlite");
     withEnv(target, () => {
       const resolved = resolveDbPath();

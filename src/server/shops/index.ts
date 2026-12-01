@@ -4,7 +4,7 @@ import { createRunner, type PreflightInput, type SourceAdapter } from "./jobs-ru
 import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT, type AdapterOptions } from "./superset-adapter";
 import { createSavedMetricAdapter } from "./saved-metric-adapter";
 import { multiShopRoutes } from "./extraction-api";
-import { createShopLookupService } from "./shop-lookup";
+import { createShopLookupService, type ShopLookupService } from "./shop-lookup";
 
 export { MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
 export type { SourceAdapter } from "./jobs-runner";
@@ -12,6 +12,8 @@ export type { SourceAdapter } from "./jobs-runner";
 export interface MultiShopOptions {
   dbPath: string;
   adapter?: SourceAdapter;
+  /** Внедряемый lookup: тесты передают заглушку, чтобы не создавать Superset-транспорт. */
+  lookup?: ShopLookupService;
   maxPages?: number;
   pageSize?: number;
 }
@@ -36,7 +38,7 @@ export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; s
   const adapter = options.adapter ?? createDispatchAdapter();
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
-  return { routes: multiShopRoutes({ store, runner, adapter, lookup: createShopLookupService() }), store };
+  return { routes: multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService() }), store };
 }
 
 export function multiShopStore(dbPath: string = MULTI_SHOP_DB_DEFAULT): JobsStore {

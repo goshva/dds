@@ -3,6 +3,8 @@ import { migrate, observationHash, OBSERVATION_METRICS, type JobStatus } from ".
 import { finalizeJobInDb, markFinalizationFailedInDb, type FailureMarkResult, type FinalizeOutcome } from "./jobs-finalize";
 import { deserializeSnapshot, serializeSnapshot, type JobConfigSnapshot } from "./job-snapshot";
 import { readMetricObservations, saveMetricObservations, verifyMetricObservations, type MetricObservation, type MetricVerifyExpectation, type MetricVerifyResult } from "./metric-observations";
+import { readJobMetricObservations, readShopMetricSeries } from "./shop-metric-read";
+import type { JobMetricObservationsQuery, JobMetricObservationsResult, ShopMetricSeriesQuery, ShopMetricSeriesResult } from "./shop-metric-read-types";
 import { verifyStorageInDb } from "./jobs-storage-verify";
 import type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
 export type { VerifyExpectation, VerifyResult } from "./jobs-verify-types";
@@ -151,6 +153,14 @@ export class JobsStore {
   }
   readMetricObservations(runId: string, limit = 100): Array<Record<string, unknown>> {
     return readMetricObservations(this.db, runId, limit);
+  }
+  /** Stage 1: наблюдения конкретного задания (runId + shopNo + зарегистрированные метрики + окно). */
+  readJobMetricObservations(query: JobMetricObservationsQuery): JobMetricObservationsResult {
+    return readJobMetricObservations(this.db, query);
+  }
+  /** Stage 1: shop-scoped чтение последнего успешного Saved Metric задания магазина. */
+  readShopMetricSeries(query: ShopMetricSeriesQuery): ShopMetricSeriesResult {
+    return readShopMetricSeries(this.db, query);
   }
 }
 function mapJob(row: Record<string, unknown>): JobRecord {
