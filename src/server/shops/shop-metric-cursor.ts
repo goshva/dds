@@ -1,5 +1,7 @@
 /** Курсор продолжения истории: фиксирует запуск, магазин, метрику, окно и позицию страницы. */
 
+import { isCalendarDate } from "./calendar-date";
+
 export const CURSOR_VERSION = 1;
 
 export interface CursorPayload {
@@ -21,19 +23,24 @@ export function encodeCursor(payload: CursorPayload): string {
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
-/** Повреждённый или неполный курсор — стабильная ошибка, без доверия к данным клиента. */
+/**
+ * Повреждённый, неполный или календарно невозможный курсор — стабильная ошибка `INVALID_CURSOR`.
+ * Даты проверяются календарно: подделанный `lastDate` не должен приводить к исключению при чтении.
+ */
 export function decodeCursor(raw: string): CursorDecodeResult {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<CursorPayload> | null;
-    const valid = parsed !== null && typeof parsed === "object"
-      && parsed.v === CURSOR_VERSION
-      && typeof parsed.runId === "string" && parsed.runId !== ""
-      && typeof parsed.shopNo === "string" && parsed.shopNo !== ""
-      && typeof parsed.metricProfileId === "string" && parsed.metricProfileId !== ""
-      && (parsed.from === null || typeof parsed.from === "string")
-      && (parsed.to === null || typeof parsed.to === "string")
-      && typeof parsed.lastDate === "string" && DATE_RE.test(parsed.lastDate)
-      && Number.isInteger(parsed.lastId) && (parsed.lastId as number) > 0;
+    if (parsed === null || typeof parsed !== "object") return { ok: false, code: "INVALID_CURSOR" };
+    const { v, runId, shopNo, metricProfileId, from, to, lastDate, lastId } = parsed;
+    const calendar = (value: unknown): boolean => typeof value === "string" && DATE_RE.test(value) && isCalendarDate(value);
+    const valid = v === CURSOR_VERSION
+      && typeof runId === "string" && runId !== ""
+      && typeof shopNo === "string" && shopNo !== ""
+      && typeof metricProfileId === "string" && metricProfileId !== ""
+      && (from === null || calendar(from))
+      && (to === null || calendar(to))
+      && calendar(lastDate)
+      && Number.isInteger(lastId) && (lastId as number) > 0;
     return valid ? { ok: true, value: parsed as CursorPayload } : { ok: false, code: "INVALID_CURSOR" };
   } catch {
     return { ok: false, code: "INVALID_CURSOR" };

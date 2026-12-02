@@ -1,4 +1,4 @@
-import { isCalendarDate } from "./extraction-api";
+import { isCalendarDate } from "./calendar-date";
 
 export const DEFAULT_METRIC_PROFILE_ID = "qty_orders_delivered";
 export const DEFAULT_HISTORY_LIMIT = 1000;

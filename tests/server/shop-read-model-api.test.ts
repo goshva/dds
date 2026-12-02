@@ -464,3 +464,18 @@ describe("MS2-STAGE-2C - read model hardening (API)", () => {
     store.close();
   });
 });
+
+describe("MS2-STAGE-2C - reviewer findings (API)", () => {
+  test("RM-31 forged cursor dates return 400 INVALID_CURSOR", async () => {
+    const { routes, store } = app(tempDb());
+    seed(store, "run-a", "7745");
+    const page = await get(routes, HISTORY("7745", "?limit=3"));
+    const raw = page.body.data.nextCursor as string;
+    const payload = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
+    const forged = Buffer.from(JSON.stringify({ ...payload, lastDate: "0000-99-99" }), "utf8").toString("base64url");
+    const response = await get(routes, HISTORY("7745", `?limit=3&cursor=${encodeURIComponent(forged)}`));
+    expect(response.status).toBe(400);
+    expect(response.body.meta.reason).toBe("INVALID_CURSOR");
+    store.close();
+  });
+});

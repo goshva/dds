@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { JobsStore } from "../../src/server/shops/jobs-store";
 import { readShopMetricSeries } from "../../src/server/shops/shop-metric-read";
+import { encodeCursor } from "../../src/server/shops/shop-metric-cursor";
 import { createMultiShopApi } from "../../src/server/shops/index";
 import { getMetricProfile } from "../../src/server/shops/metric-profile";
 import { getActiveSourceProfile } from "../../src/server/shops/source-profile";
@@ -638,5 +639,32 @@ describe("MS2-STAGE-2C - cursor and snapshot consistency", () => {
     expect(result.ok && result.series.observationsCount).toBe(7);
     reader.close();
     writer.close();
+  });
+});
+
+describe("MS2-STAGE-2C - reviewer findings", () => {
+  test("S2C-6 forged cursor dates are rejected with INVALID_CURSOR", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745");
+    const base = { v: 1, runId: "run-a", shopNo: "7745", metricProfileId: "qty_orders_delivered", from: null, to: null, lastDate: "2026-11-25", lastId: 1 };
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, lastDate: "0000-99-99" }) })).toEqual({ ok: false, code: "INVALID_CURSOR" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, lastDate: "2026-02-31" }) })).toEqual({ ok: false, code: "INVALID_CURSOR" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, from: "zzz" }) })).toEqual({ ok: false, code: "INVALID_CURSOR" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, to: "9999-13-45" }) })).toEqual({ ok: false, code: "INVALID_CURSOR" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, to: "2026-11-30" }), to: "2026-11-28" })).toEqual({ ok: false, code: "CURSOR_MISMATCH" });
+    expect(store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: encodeCursor({ ...base, metricProfileId: "other_metric" }) })).toEqual({ ok: false, code: "CURSOR_MISMATCH" });
+    store.close();
+  });
+
+  test("S2C-7 nextFrom is withheld when the last date has more rows (cursor required)", () => {
+    const store = new JobsStore(tempDb());
+    savedMetricJob(store, "run-a", "7745", "SUCCESS", observations(["2026-11-25", "2026-11-25", "2026-11-28"], [10, 20, 30]));
+    const page = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", limit: 1 });
+    expect(page.ok && page.series.observations.map((row) => row.value)).toEqual([10]);
+    expect(page.ok && page.series.nextFrom).toBeNull();
+    expect(page.ok && page.series.nextCursor).not.toBeNull();
+    const page2 = store.readShopMetricSeries({ shopNo: "7745", metricProfileId: "qty_orders_delivered", cursor: page.ok ? page.series.nextCursor : null, limit: 2 });
+    expect(page2.ok && page2.series.observations.map((row) => row.value)).toEqual([20, 30]);
+    store.close();
   });
 });

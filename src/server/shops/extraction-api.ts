@@ -7,6 +7,8 @@ import { getActiveSourceProfile, getProfileById } from "./source-profile";
 import { resolveMetricsForSource, type TimeGrain } from "./metric-profile";
 import { resolveTimeDimension } from "./time-dimension";
 import { freezeSnapshot } from "./job-snapshot";
+import { isCalendarDate } from "./calendar-date";
+export { isCalendarDate } from "./calendar-date";
 
 export interface MultiShopApiDeps {
   store: JobsStore;
@@ -18,7 +20,6 @@ export interface MultiShopApiDeps {
 }
 
 const SHOP_RE = /^\d{3,6}$/;
-const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SOURCE = "multi_shop_jobs";
 
 export interface JobInput {
@@ -32,15 +33,6 @@ export interface JobInput {
   timeField: string | null;
   timeGrain: string | null;
   idempotencyKey: string | null;
-}
-
-/** Календарная проверка: формат и реальность даты (2026-02-30 недопустима). */
-export function isCalendarDate(value: string): boolean {
-  const match = DATE_RE.exec(value);
-  if (!match) return false;
-  const [, year, month, day] = match;
-  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
-  return date.getUTCFullYear() === Number(year) && date.getUTCMonth() === Number(month) - 1 && date.getUTCDate() === Number(day);
 }
 
 /** Валидация параметров задания: shopNo обязателен, диапазон дат проверяется на backend. */

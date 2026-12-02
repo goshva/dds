@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import { decodeCursor, encodeCursor, CURSOR_VERSION, type CursorPayload } from "./shop-metric-cursor";
+import { isCalendarDate } from "./calendar-date";
 import { addDays, pageGaps } from "./shop-metric-gaps";
 import { resolveJob } from "./shop-metric-jobs";
 import { getMetricProfile } from "./metric-profile";
@@ -34,7 +35,6 @@ function text(value: unknown): string | null {
 function normalizeLimit(limit: number | undefined): number {
   return Number.isInteger(limit) && (limit ?? 0) > 0 ? Math.min(limit!, MAX_LIMIT) : DEFAULT_LIMIT;
 }
-
 export function mapObservationRow(row: Record<string, unknown>): MetricObservationRow {
   return {
     date: String(row.date),
@@ -53,7 +53,7 @@ export function readQuality(db: Database, runId: string): ShopMetricQualityCheck
 }
 
 /** Одна страница наблюдений: позиция продолжения — keyset по (date, id), устойчивый к дублям дат. */
-function readPage(db: Database, runId: string, shopNo: string, metricProfileIds: readonly string[], window: Window, limit: number, position: Position | null): { rows: MetricObservationRow[]; total: number; lastId: number | null; hasMore: boolean } {
+function readPage(db: Database, runId: string, shopNo: string, metricProfileIds: readonly string[], window: Window, limit: number, position: Position | null): { rows: MetricObservationRow[]; total: number; lastId: number | null; hasMore: boolean; nextDate: string | null } {
   const placeholders = metricProfileIds.map(() => "?").join(", ");
   const base = ["run_id = ?", "shop_no = ?", `metric_profile_id IN (${placeholders})`];
   const baseParams: Array<string | number> = [runId, shopNo, ...metricProfileIds];
@@ -66,11 +66,13 @@ function readPage(db: Database, runId: string, shopNo: string, metricProfileIds:
   const stored = db.query(`SELECT id, date, value, unit, metric_profile_id, semantics_status, source_ts_ms, date_source FROM shop_metric_observations WHERE ${conditions.join(" AND ")} ORDER BY date ASC, id ASC LIMIT ?`).all(...params, limit + 1) as Array<Record<string, unknown>>;
   const hasMore = stored.length > limit;
   const page = hasMore ? stored.slice(0, limit) : stored;
+  const nextRow = hasMore ? stored[limit]! : null;
   return {
     rows: page.map(mapObservationRow),
     total,
     lastId: page.length > 0 ? Number(page[page.length - 1]!.id) : null,
     hasMore,
+    nextDate: nextRow ? String(nextRow.date) : null,
   };
 }
 
@@ -92,7 +94,7 @@ export function readJobMetricObservations(db: Database, query: JobMetricObservat
     const decoded = decodeCursor(String(query.cursor));
     if (!decoded.ok) return { ok: false, code: "INVALID_CURSOR" };
     cursor = decoded.value;
-    if (cursor.shopNo !== shopNo || cursor.runId !== runId || !metricProfileIds.includes(cursor.metricProfileId)) return { ok: false, code: "CURSOR_MISMATCH" };
+    if (cursor.shopNo !== shopNo || cursor.runId !== runId || metricProfileIds.length !== 1 || metricProfileIds[0] !== cursor.metricProfileId) return { ok: false, code: "CURSOR_MISMATCH" };
     const requestFrom = query.from === undefined || query.from === null || query.from === "" ? null : String(query.from);
     const requestTo = query.to === undefined || query.to === null || query.to === "" ? null : String(query.to);
     if (requestFrom !== null && requestFrom !== cursor.from) return { ok: false, code: "CURSOR_MISMATCH" };
@@ -103,13 +105,18 @@ export function readJobMetricObservations(db: Database, query: JobMetricObservat
     : { from: query.from ?? null, to: query.to ?? null };
   const limit = normalizeLimit(query.limit);
   const position: Position | null = cursor ? { date: cursor.lastDate, id: cursor.lastId } : null;
-  const { rows, total, lastId, hasMore } = readPage(db, runId, shopNo, metricProfileIds, window, limit, position);
+  const { rows, total, lastId, hasMore, nextDate } = readPage(db, runId, shopNo, metricProfileIds, window, limit, position);
   if (rows.length === 0) return { ok: false, code: "NO_DATA" };
   const dates = rows.map((row) => row.date);
   const lastDate = dates[dates.length - 1]!;
-  const nextCursor = hasMore && lastId !== null
+  // Курсор выпускается только для календарно корректной последней даты и ровно одной метрики:
+  // иначе сервер выдал бы токен, который сам же отвергнет при продолжении.
+  const nextCursor = hasMore && lastId !== null && metricProfileIds.length === 1 && isCalendarDate(lastDate)
     ? encodeCursor({ v: CURSOR_VERSION, runId, shopNo, metricProfileId: metricProfileIds[0]!, from: window.from, to: window.to, lastDate, lastId })
     : null;
+  // nextFrom безопасен только если следующая строка лежит на более поздней дате:
+  // иначе продолжение по дате потеряло бы строки той же даты, и клиенту нужен nextCursor.
+  const nextFrom = hasMore && nextDate !== lastDate ? addDays(lastDate, 1) : null;
   const data: JobMetricObservations = {
     runId,
     shopNo,
@@ -122,7 +129,7 @@ export function readJobMetricObservations(db: Database, query: JobMetricObservat
     pageObservationsCount: rows.length,
     totalObservations: total,
     truncated: hasMore,
-    nextFrom: hasMore ? addDays(lastDate, 1) : null,
+    nextFrom,
     nextCursor,
     observations: rows,
     gaps: pageGaps({ dates, previousLastDate: cursor?.lastDate ?? null, to: window.to, truncated: hasMore }),

@@ -44,7 +44,12 @@ export interface JobMetricObservations {
   /** Всего строк по полным фильтрам (run + shop + metric + окно), не зависит от страницы. */
   totalObservations: number;
   truncated: boolean;
+  /**
+   * Legacy-продолжение по дате. `null` при `truncated = true` означает, что продолжение возможно
+   * только через `nextCursor` (на последней дате страницы есть ещё строки).
+   */
   nextFrom: string | null;
+  /** Токен продолжения; выпускается только для корректной последней даты и одной метрики. */
   nextCursor: string | null;
   observations: MetricObservationRow[];
   gaps: string[];

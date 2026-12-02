@@ -1,5 +1,7 @@
 /** Разбор дневной метки Chart API: числовая полночь UTC либо строковая bucket-дата. */
 
+import { isCalendarDate } from "./calendar-date";
+
 /** Метка не соответствует подтверждённому формату: обработка останавливается (fail closed). */
 export class SavedMetricTimestampError extends Error {
   readonly code: string;
@@ -28,13 +30,14 @@ function parseEpochMidnight(value: number, period: DailyBucketPeriod): DailyBuck
   return withinPeriod(date.toISOString().slice(0, 10), value, "chart_epoch_utc_midnight", period);
 }
 
-/** Строковая метка: принимается дата без времени либо ISO-полночь UTC; иные варианты отклоняются. */
+/** Строковая метка: принимается календарно корректная дата без времени либо ISO-полночь UTC. */
 function parseBucketLabel(text: string, period: DailyBucketPeriod): DailyBucket {
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
-  if (dateOnly) return withinPeriod(dateOnly[0]!, null, "bucket_label", period);
+  if (dateOnly) return isCalendarDate(dateOnly[0]!) ? withinPeriod(dateOnly[0]!, null, "bucket_label", period) : { date: null, tsMs: null, source: "invalid" };
   const iso = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
   if (!iso) return { date: null, tsMs: null, source: "invalid" };
   const [, date, hours, minutes, seconds = "00", zone] = iso;
+  if (!isCalendarDate(date!)) return { date: null, tsMs: null, source: "invalid" };
   if (hours !== "00" || minutes !== "00" || seconds !== "00") return { date: null, tsMs: null, source: "ambiguous_time" };
   if (zone !== undefined && zone !== "Z" && !/^[+-]00:?00$/.test(zone)) return { date: null, tsMs: null, source: "ambiguous_zone" };
   const ms = Date.parse(zone ? text : `${date}T00:00:00Z`);

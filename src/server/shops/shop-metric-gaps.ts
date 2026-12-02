@@ -4,11 +4,16 @@ const DAY_MS = 86_400_000;
 /** Защитный предел обхода (~100 лет): не ограничение данных, окно задаётся валидными датами. */
 const MAX_GAP_DAYS = 36_525;
 
-export function addDays(date: string, days: number): string {
-  return new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
+/** Сдвиг даты. Некорректная или невозможная дата не роняет чтение: возвращается null. */
+export function addDays(date: string, days: number): string | null {
+  const ms = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return null;
+  const shifted = new Date(ms + days * DAY_MS);
+  return Number.isNaN(shifted.getTime()) ? null : shifted.toISOString().slice(0, 10);
 }
 
-function collect(startDate: string, endExclusive: string, present: ReadonlySet<string>, out: string[]): void {
+function collect(startDate: string | null, endExclusive: string | null, present: ReadonlySet<string>, out: string[]): void {
+  if (startDate === null || endExclusive === null) return;
   const startMs = Date.parse(`${startDate}T00:00:00Z`);
   const endMs = Date.parse(`${endExclusive}T00:00:00Z`);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return;
@@ -33,6 +38,7 @@ export interface GapInput {
  * 3) замыкающие пропуски — только при полном чтении и заданной правой границе.
  * Непрочитанные из-за лимита дни пропусками не объявляются; на первой странице даты до первой
  * наблюдаемой записи отсутствующими не объявляются (граница покрытия источника не подтверждена).
+ * Некорректные сохранённые даты не приводят к исключению: диапазон пропускается.
  */
 export function pageGaps(input: GapInput): string[] {
   const { dates, previousLastDate, to, truncated } = input;
@@ -41,10 +47,11 @@ export function pageGaps(input: GapInput): string[] {
   const sorted = [...dates].sort();
   const firstDate = sorted[0]!;
   const lastDate = sorted[sorted.length - 1]!;
+  if (!Number.isFinite(Date.parse(`${firstDate}T00:00:00Z`)) || !Number.isFinite(Date.parse(`${lastDate}T00:00:00Z`))) return [];
   const lastDateExclusive = addDays(lastDate, 1);
   const gaps: string[] = [];
   if (previousLastDate !== null && previousLastDate < firstDate) collect(addDays(previousLastDate, 1), firstDate, present, gaps);
   collect(firstDate, lastDateExclusive, present, gaps);
-  if (!truncated && to !== null && to > lastDateExclusive) collect(lastDateExclusive, to, present, gaps);
+  if (!truncated && to !== null && lastDateExclusive !== null && to > lastDateExclusive) collect(lastDateExclusive, to, present, gaps);
   return gaps;
 }

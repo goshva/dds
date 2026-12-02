@@ -185,3 +185,13 @@ describe("MS2-PARSE-ONLY-01 — persistence", () => {
     store.close();
   });
 });
+
+describe("MS2-STAGE-2C - bucket label calendar validation", () => {
+  test("parseDailyBucket rejects non-calendar dates", () => {
+    expect(parseDailyBucket("2026-13-45").source).toBe("invalid");
+    expect(parseDailyBucket("2026-02-31").source).toBe("invalid");
+    expect(parseDailyBucket("2026-00-00").source).toBe("invalid");
+    expect(parseDailyBucket("2026-02-28").source).toBe("bucket_label");
+    expect(parseDailyBucket("2026-02-28T00:00:00").source).toBe("bucket_label");
+  });
+});
