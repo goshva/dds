@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { MetricProfile } from "./metric-profile";
 import { resolveMetricsForSource } from "./metric-profile";
@@ -261,5 +261,6 @@ export function buildDryRunReport(now: () => Date = () => new Date()): Benchmark
 export function writeBenchmarkReport(report: BenchmarkPreflightReport, outPath: string): void {
   const dir = dirname(outPath);
   if (dir && dir !== "." && dir !== "/") mkdirSync(dir, { recursive: true });
-  Bun.write(outPath, `${JSON.stringify(report, null, 2)}\n`);
+  // Синхронная запись: вызывающий код (CLI) гарантированно завершается после сохранения отчёта.
+  writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 }

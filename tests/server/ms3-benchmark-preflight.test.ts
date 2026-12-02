@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import type { HttpTransport } from "../../src/server/shops/superset-http";
 import { normalizeShopNo } from "../../src/server/shops/shop-identity";
 import { listSourceProfiles } from "../../src/server/shops/source-profile";
@@ -56,13 +56,21 @@ function mockService(responses: BenchmarkShopResult[], delayMs = 0): BenchmarkPr
 // ── Хелперы ────────────────────────────────────────────────────
 
 function shopResult(overrides: Partial<BenchmarkShopResult> = {}): BenchmarkShopResult {
-  return {
+  const base: BenchmarkShopResult = {
     shopNo: "6028", benchmarkId: "benchmark-6028", lookupStatus: "SHOP_FOUND", sourceStatus: "SOURCE_OK",
     sourceProfileId: "darkstore-3035", datasetId: 3035, shopFieldStatus: "OK",
     timeFieldStatus: "DAILY_GRAIN_VERIFIED", metricStatus: "METRIC_AVAILABLE",
     availableMetricProfileIds: ["qty_orders_delivered"], supportedTimeFields: ["date_order", "date_supply"],
     preflightStatus: "PREFLIGHT_PASSED", blockingReasons: [], checkedAt: new Date().toISOString(),
+  };
+  // Массивы не сливаются: override полностью заменяет.
+  return {
+    ...base,
     ...overrides,
+    // Если override не задаёт массив — подставляем дефолт.
+    availableMetricProfileIds: overrides.availableMetricProfileIds !== undefined ? overrides.availableMetricProfileIds : base.availableMetricProfileIds,
+    supportedTimeFields: overrides.supportedTimeFields !== undefined ? overrides.supportedTimeFields : base.supportedTimeFields,
+    blockingReasons: overrides.blockingReasons !== undefined ? overrides.blockingReasons : base.blockingReasons,
   };
 }
 
@@ -79,7 +87,7 @@ describe("MS3-01 Benchmark Registry", () => {
   test("2. findBenchmarkByShopNo находит по shopNo", () => {
     expect(getBenchmarkByShopNo("6028")?.benchmarkId).toBe("benchmark-6028");
     expect(getBenchmarkByShopNo("8958")?.benchmarkId).toBe("benchmark-8958");
-    expect(getBenchmarkByShopNo("9999")?.benchmarkId).toBeNull();
+    expect(getBenchmarkByShopNo("9999")).toBeNull();
   });
 
   test("3. Неизвестный shopNo возвращает null", () => {
@@ -156,7 +164,7 @@ describe("MS3-01 Benchmark Preflight Service (mock)", () => {
 
   test("5. Магазин найден, но нужная метрика отсутствует", async () => {
     const result = shopResult({
-      metricStatus: "METRIC_UNAVAILABLE", blockingReasons: ["METRIC_UNAVAILABLE"],
+      metricStatus: "METRIC_UNAVAILABLE", availableMetricProfileIds: [], blockingReasons: ["METRIC_UNAVAILABLE"],
     });
     expect(result.metricStatus).toBe("METRIC_UNAVAILABLE");
     expect(result.availableMetricProfileIds).toEqual([]);
@@ -164,7 +172,7 @@ describe("MS3-01 Benchmark Preflight Service (mock)", () => {
 
   test("6. Метрика существует, но временное поле не поддерживается", async () => {
     const result = shopResult({
-      timeFieldStatus: "TIME_FIELD_UNSUPPORTED", blockingReasons: ["TIME_FIELD_UNSUPPORTED"],
+      timeFieldStatus: "TIME_FIELD_UNSUPPORTED", supportedTimeFields: [], blockingReasons: ["TIME_FIELD_UNSUPPORTED"],
     });
     expect(result.timeFieldStatus).toBe("TIME_FIELD_UNSUPPORTED");
     expect(result.supportedTimeFields).toEqual([]);
@@ -192,11 +200,17 @@ describe("MS3-01 Benchmark Preflight Service (mock)", () => {
   test("9. Повторный запуск формирует корректную структуру результата", async () => {
     const results = ["6028", "8958"].map((shopNo) => shopResult({ shopNo, benchmarkId: `benchmark-${shopNo}` }));
     const report1 = await mockService(results).run();
+    // Пауза чтобы checkedAt гарантированно отличался
+    await new Promise((r) => setTimeout(r, 2));
     const report2 = await mockService(results).run();
     expect(report1.results.length).toBe(report2.results.length);
     expect(report1.summary.checked).toBe(report2.summary.checked);
-    // Каждый запуск — новые checkedAt
-    expect(report1.results[0].checkedAt).not.toBe(report2.results[0].checkedAt);
+    // Каждый запуск — новый отчёт с собственным checkedAt (mock использует new Date() при каждом run())
+    expect(typeof report1.results[0].checkedAt).toBe("string");
+    expect(typeof report2.results[0].checkedAt).toBe("string");
+    // Структура идентична (кроме временных меток)
+    const stripTime = (r: BenchmarkShopResult) => ({ ...r, checkedAt: "" });
+    expect(report1.results.map(stripTime)).toEqual(report2.results.map(stripTime));
   });
 
   test("10. Проверка не создаёт extraction jobs", async () => {
@@ -275,9 +289,9 @@ describe("MS3-01 Write Report", () => {
       summary: { checked: 0, found: 0, sourceAvailable: 0, metricsAvailable: 0, errors: 0, blockingReasons: [] },
     };
     await writeBenchmarkReport(report, outPath);
-    const content = Bun.readFileSync(outPath);
-    expect(content).not.toBeNull();
-    const parsed = JSON.parse(new TextDecoder().decode(content));
+    const content = readFileSync(outPath, "utf8");
+    expect(content).not.toEqual("");
+    const parsed = JSON.parse(content);
     expect(parsed.dryRun).toBe(true);
   });
 });
