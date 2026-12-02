@@ -5,6 +5,7 @@ import { createSupersetAdapter, MULTI_SHOP_DB_DEFAULT, type AdapterOptions } fro
 import { createSavedMetricAdapter } from "./saved-metric-adapter";
 import { multiShopRoutes } from "./extraction-api";
 import { createShopLookupService, type ShopLookupService } from "./shop-lookup";
+import { createBenchmarkPreflightService, type BenchmarkPreflightService } from "./benchmark-preflight";
 import { readModelRoutes } from "./shop-read-model-api";
 
 export { MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
@@ -15,6 +16,8 @@ export interface MultiShopOptions {
   adapter?: SourceAdapter;
   /** Внедряемый lookup: тесты передают заглушку, чтобы не создавать Superset-транспорт. */
   lookup?: ShopLookupService;
+  /** Внедряемый benchmark-preflight: тесты передают мок-транспорт, production использует defaultTransport. */
+  benchmarks?: BenchmarkPreflightService;
   maxPages?: number;
   pageSize?: number;
 }
@@ -40,7 +43,7 @@ export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; s
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
   // Read Model монтируется на тот же JobsStore, что Runner и jobs API: второго подключения к базе нет.
-  const routes = multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService() });
+  const routes = multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService(), benchmarks: options.benchmarks ?? createBenchmarkPreflightService() });
   routes.route("/", readModelRoutes({ store }));
   return { routes, store };
 }

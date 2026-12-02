@@ -8,6 +8,7 @@ import { resolveMetricsForSource, type TimeGrain } from "./metric-profile";
 import { resolveTimeDimension } from "./time-dimension";
 import { freezeSnapshot } from "./job-snapshot";
 import { isCalendarDate } from "./calendar-date";
+import { buildDryRunReport, type BenchmarkPreflightService } from "./benchmark-preflight";
 export { isCalendarDate } from "./calendar-date";
 
 export interface MultiShopApiDeps {
@@ -15,6 +16,8 @@ export interface MultiShopApiDeps {
   runner: Runner;
   adapter: SourceAdapter;
   lookup?: ShopLookupService;
+  /** MS3-01: пакетный preflight эталонных магазинов; без зависимости endpoint отвечает 503. */
+  benchmarks?: BenchmarkPreflightService;
   defaultPageSize?: number;
   maxPages?: number;
 }
@@ -86,6 +89,24 @@ export function multiShopRoutes(deps: MultiShopApiDeps): Hono {
     if (!parsed.ok) return context.json(notAvailable(parsed.code, SOURCE), 400);
     const report = await deps.adapter.preflight(parsed.value as PreflightInput);
     return context.json(ok(report, SOURCE));
+  });
+
+  // MS3-01: read-only пакетная проверка эталонных магазинов. Job не создаётся, данные не изменяются.
+  app.post("/api/multi-shop/benchmarks/preflight", async (context) => {
+    if (!deps.benchmarks) return context.json(notAvailable("SOURCE_UNAVAILABLE", SOURCE), 503);
+    const body = (await context.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const dryRun = body.dryRun === true;
+    if (dryRun) return context.json(ok(buildDryRunReport(), SOURCE));
+    if (body.shops !== undefined && !Array.isArray(body.shops)) return context.json(notAvailable("INVALID_SHOPS", SOURCE), 400);
+    const shops = (body.shops as unknown[] | undefined)?.map((value) => String(value));
+    if (shops && shops.some((shop) => !SHOP_RE.test(shop.trim()))) return context.json(notAvailable("INVALID_SHOPNO", SOURCE), 400);
+    try {
+      const report = await deps.benchmarks.run(shops && shops.length > 0 ? { shops } : undefined);
+      return context.json(ok(report, SOURCE));
+    } catch {
+      // Внутренние детали не раскрываются: стабильный код, без message источника.
+      return context.json(notAvailable("SOURCE_UNAVAILABLE", SOURCE), 503);
+    }
   });
 
   app.post("/api/multi-shop/jobs", async (context) => {

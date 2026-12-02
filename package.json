@@ -27,6 +27,8 @@
     "aggregates:test": "bun test tools/fetch-darkstore-aggregates.test.ts tools/fetch-darkstore-aggregates.charts.test.ts tools/fetch-darkstore-aggregates.shopno.test.ts tools/fetch-darkstore-aggregates.edge.test.ts tools/fetch-darkstore-aggregates.security.test.ts",
     "aggregates:test:live": "SUPERSET_LIVE_TESTS=1 bun test tools/fetch-darkstore-aggregates.live.test.ts",
     "dataset:access": "bun tools/probe-dataset-access.ts",
+    "benchmarks:preflight": "bun tools/benchmark-preflight.ts",
+    "benchmarks:test": "bun test tests/server/ms3-benchmark-preflight.test.ts",
     "pii:redact": "bun tools/redact-pii.ts",
     "pii:test": "bun test tools/redact-pii.test.ts",
     "pii:inventory": "bun tools/pii-tracked-inventory.ts",
