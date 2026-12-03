@@ -6,6 +6,8 @@ import { createSavedMetricAdapter } from "./saved-metric-adapter";
 import { multiShopRoutes } from "./extraction-api";
 import { createShopLookupService, type ShopLookupService } from "./shop-lookup";
 import { readModelRoutes } from "./shop-read-model-api";
+import { benchmarkRoutes } from "./benchmark-api";
+import { createBenchmarkPreflightService } from "./benchmark-preflight";
 
 export { MULTI_SHOP_DB_DEFAULT } from "./superset-adapter";
 export type { SourceAdapter } from "./jobs-runner";
@@ -40,8 +42,12 @@ export function createMultiShopApi(options: MultiShopOptions): { routes: Hono; s
   const runner = createRunner(store, adapter, { pageSize: options.pageSize ?? 1000, maxPages: options.maxPages ?? 50 });
   if (interrupted > 0) console.warn(`[multi-shop] помечено INTERRUPTED заданий: ${interrupted}`);
   // Read Model монтируется на тот же JobsStore, что Runner и jobs API: второго подключения к базе нет.
-  const routes = multiShopRoutes({ store, runner, adapter, lookup: options.lookup ?? createShopLookupService() });
+  const lookup = options.lookup ?? createShopLookupService();
+  const routes = multiShopRoutes({ store, runner, adapter, lookup });
   routes.route("/", readModelRoutes({ store }));
+  // MS3-01: read-only пакетная проверка эталонных магазинов (lookup + dispatch adapter; jobs не создаются).
+  const benchmarkAdapter = options.adapter ?? createDispatchAdapter();
+  routes.route("/", benchmarkRoutes({ lookup, preflight: createBenchmarkPreflightService({ lookup, adapter: benchmarkAdapter }) }));
   return { routes, store };
 }
 

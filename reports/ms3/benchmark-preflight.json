@@ -1,0 +1,98 @@
+{
+  "scope": "all",
+  "dryRun": false,
+  "totals": {
+    "checked": 4,
+    "found": 3,
+    "sourceAvailable": 3,
+    "metricsAvailable": 4,
+    "errors": 0
+  },
+  "blockingReasons": [
+    "UNKNOWN_SHOP"
+  ],
+  "results": [
+    {
+      "shopNo": "6028",
+      "benchmarkId": "benchmark-6028",
+      "lookupStatus": "SHOP_FOUND",
+      "sourceStatus": "SOURCE_OK",
+      "sourceProfileId": "darkstore-3035",
+      "datasetId": 3035,
+      "shopFieldStatus": "AVAILABLE",
+      "timeFieldStatus": "AVAILABLE",
+      "metricStatus": "METRIC_AVAILABLE",
+      "availableMetricProfileIds": [
+        "qty_orders_delivered"
+      ],
+      "supportedTimeFields": [
+        "date_supply"
+      ],
+      "preflightStatus": "PREFLIGHT_PASSED",
+      "blockingReasons": [],
+      "checkedAt": "2026-12-03T06:43:30.561Z"
+    },
+    {
+      "shopNo": "8958",
+      "benchmarkId": "benchmark-8958",
+      "lookupStatus": "SHOP_FOUND",
+      "sourceStatus": "SOURCE_OK",
+      "sourceProfileId": "darkstore-3035",
+      "datasetId": 3035,
+      "shopFieldStatus": "AVAILABLE",
+      "timeFieldStatus": "AVAILABLE",
+      "metricStatus": "METRIC_AVAILABLE",
+      "availableMetricProfileIds": [
+        "qty_orders_delivered"
+      ],
+      "supportedTimeFields": [
+        "date_supply"
+      ],
+      "preflightStatus": "PREFLIGHT_PASSED",
+      "blockingReasons": [],
+      "checkedAt": "2026-12-03T06:43:37.142Z"
+    },
+    {
+      "shopNo": "8471",
+      "benchmarkId": "benchmark-8471",
+      "lookupStatus": "UNKNOWN_SHOP",
+      "sourceStatus": "NOT_CHECKED",
+      "sourceProfileId": "darkstore-3035",
+      "datasetId": 3035,
+      "shopFieldStatus": "NOT_CHECKED",
+      "timeFieldStatus": "AVAILABLE",
+      "metricStatus": "METRIC_AVAILABLE",
+      "availableMetricProfileIds": [
+        "qty_orders_delivered"
+      ],
+      "supportedTimeFields": [
+        "date_supply"
+      ],
+      "preflightStatus": "NOT_CHECKED",
+      "blockingReasons": [
+        "UNKNOWN_SHOP"
+      ],
+      "checkedAt": "2026-12-03T06:43:40.874Z"
+    },
+    {
+      "shopNo": "9493",
+      "benchmarkId": "benchmark-9493",
+      "lookupStatus": "SHOP_FOUND",
+      "sourceStatus": "SOURCE_OK",
+      "sourceProfileId": "darkstore-3035",
+      "datasetId": 3035,
+      "shopFieldStatus": "AVAILABLE",
+      "timeFieldStatus": "AVAILABLE",
+      "metricStatus": "METRIC_AVAILABLE",
+      "availableMetricProfileIds": [
+        "qty_orders_delivered"
+      ],
+      "supportedTimeFields": [
+        "date_supply"
+      ],
+      "preflightStatus": "PREFLIGHT_PASSED",
+      "blockingReasons": [],
+      "checkedAt": "2026-12-03T06:43:42.549Z"
+    }
+  ]
+}
