@@ -50,14 +50,17 @@ bun tools/benchmark-preflight.ts --all --dry-run [--out reports/ms3/benchmark-pr
 
 ## 4. Фактические результаты проверки четырёх магазинов
 
-**Superset: NOT_CHECKED.** На момент выполнения задачи HTTPS-порт Superset (`superset.svc.vkusvill.ru:443`) не отвечает с рабочей станции (ping хоста проходит, TCP 443 — timeout; curl и bun одинаково). Реальные lookup/preflight-запросы не выполнялись. Mock-результаты не выдаются за фактические данные.
+**Superset: LIVE TEST (2026-12-03) — сеть работала.**
+Прогон `bun tools/benchmark-preflight.ts --all --out reports/ms3/benchmark-preflight.json` (реальный Superset, darkstore-3035):
+**totals:** checked=4 found=3 sourceAvailable=3 metricsAvailable=4 errors=0.
+3 магазина прошли preflight (6028, 8958, 9493), 1 заблокирован UNKNOWN_SHOP (8471).
 
 | Benchmark ID | shopNo | lookupStatus | sourceStatus | preflightStatus | metricStatus | blockingReasons |
 |---|---:|---|---|---|---|---|
-| benchmark-6028 | 6028 | NOT_CHECKED (NOT_RUN) | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | — (фактических проверок не было) |
-| benchmark-8958 | 8958 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | — |
-| benchmark-8471 | 8471 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | — |
-| benchmark-9493 | 9493 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | — |
+| benchmark-6028 | 6028 | SHOP_FOUND | SOURCE_OK | PREFLIGHT_PASSED | METRIC_AVAILABLE | — |
+| benchmark-8958 | 8958 | SHOP_FOUND | SOURCE_OK | PREFLIGHT_PASSED | METRIC_AVAILABLE | — |
+| benchmark-8471 | 8471 | UNKNOWN_SHOP | NOT_CHECKED | NOT_CHECKED | METRIC_AVAILABLE | UNKNOWN_SHOP |
+| benchmark-9493 | 9493 | SHOP_FOUND | SOURCE_OK | PREFLIGHT_PASSED | METRIC_AVAILABLE | — |
 
 Единственный фактический прогон — `--dry-run` (только реестры, без сети): все 4 магазина `source=SOURCE_OK (darkstore-3035)`, `timeField=AVAILABLE`, `metric=METRIC_AVAILABLE (qty_orders_delivered)`, `preflight=NOT_CHECKED`. Это подтверждает готовность **реестров**, а не магазинов.
 
