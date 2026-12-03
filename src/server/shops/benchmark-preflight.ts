@@ -102,12 +102,20 @@ async function fetchDatasetDetail(datasetId: number, context: RetryContext, tran
   return { columns, savedMetrics };
 }
 
-/** Проверка временных полей профиля через существующий resolveTimeDimension (дневная гранулярность). */
-function checkTimeFields(profile: SourceProfile): { supported: string[]; status: TimeFieldCheckStatus } {
+/**
+ * MS3-01B §4: статус времени оценивается НЕ по максимуму всех полей источника,
+ * а по временным полям доступных метрик (allowedTimeFields). date_supply — единственное
+ * поддерживаемое daily-поле метрики qty_orders_delivered; про date_order как daily
+ * ничего не утверждается (у метрики его нет).
+ */
+function metricTimeStatus(profile: SourceProfile, metrics: readonly MetricProfile[]): { supported: string[]; status: TimeFieldCheckStatus } {
+  const needed = new Set<string>();
+  for (const metric of metrics) for (const field of metric.allowedTimeFields) needed.add(field);
   const supported: string[] = [];
   let status: TimeFieldCheckStatus = "TIME_FIELD_UNSUPPORTED";
-  for (const field of profile.supportedTimeFields) {
-    if (!resolveTimeDimension(profile, field, "day").ok) continue;
+  for (const field of [...needed].sort()) {
+    const resolution = resolveTimeDimension(profile, field, "day");
+    if (!resolution.ok) continue;
     supported.push(field);
     const fieldStatus = profile.timeFieldStatus[field];
     if (fieldStatus === "SEMANTICS_CONFIRMED") status = "SEMANTICS_CONFIRMED";
@@ -117,29 +125,46 @@ function checkTimeFields(profile: SourceProfile): { supported: string[]; status:
   return { supported, status };
 }
 
+function assessForecast(metrics: readonly MetricProfile[]): { forecastStatus: ForecastCheckStatus; forecastBlockers: string[] } {
+  // Существующее правило forecastEligible: только CONFIRMED-семантика и forecastEligible=true.
+  const eligible = forecastEligible(metrics);
+  if (metrics.length === 0) return { forecastStatus: "FORECAST_NOT_ASSESSED", forecastBlockers: [] };
+  const blockers: string[] = [];
+  for (const metric of metrics) {
+    if (!metric.forecastEligible) blockers.push("FORECAST_NOT_ELIGIBLE");
+    if (metric.semanticsStatus !== "CONFIRMED") blockers.push("SEMANTICS_NOT_CONFIRMED");
+  }
+  return eligible
+    ? { forecastStatus: "FORECAST_ELIGIBLE", forecastBlockers: [] }
+    : { forecastStatus: "FORECAST_NOT_ELIGIBLE", forecastBlockers: [...new Set(blockers)] };
+}
+
 /**
  * Пакетный read-only preflight эталонных магазинов: только lookup и metadata-запросы источника.
  * Jobs не создаются, в хранилище ничего не пишется, запросы строго последовательны (concurrency = 1).
+ * sleep — внедряемая функция (тесты подставляют no-op); троттлинг, retry и межмагазинная пауза используют одну функцию.
  */
 export function createBenchmarkPreflightService(options: {
   transport?: HttpTransport;
   maxAttempts?: number;
   pauseMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
 } = {}): BenchmarkPreflightService {
   const attempts = options.maxAttempts ?? 2;
   const pauseMs = options.pauseMs ?? 250;
   const now = options.now ?? (() => new Date());
+  const sleep = options.sleep ?? realSleep;
   const baseTransport = options.transport ?? defaultTransport();
 
   // Transport с троттлингом между HTTP-вызовами: пакетная проверка не должна нагружать Superset.
   const throttled: HttpTransport = {
-    async authenticate() { await realSleep(pauseMs); return baseTransport.authenticate(); },
-    async post(path, body) { await realSleep(pauseMs); return baseTransport.post(path, body); },
-    async get(path) { await realSleep(pauseMs); return baseTransport.get(path); },
+    async authenticate() { await sleep(pauseMs); return baseTransport.authenticate(); },
+    async post(path, body) { await sleep(pauseMs); return baseTransport.post(path, body); },
+    async get(path) { await sleep(pauseMs); return baseTransport.get(path); },
   };
 
-  /** Магазин найден: profile → dataset-detail → независимые статусы поля, времени и метрик. */
+  /** Магазин найден: profile → dataset-detail → независимые статусы поля, времени и метрик (extraction) + отдельный forecast. */
   async function checkFoundShop(shop: BenchmarkShop, shopNo: ShopNo, datasetId: number, context: RetryContext): Promise<BenchmarkShopResult> {
     const result: BenchmarkShopResult = { ...emptyResult(shop, shopNo, now().toISOString()), lookupStatus: "SHOP_FOUND", datasetId };
     const profile = profileForDataset(datasetId);
@@ -155,7 +180,7 @@ export function createBenchmarkPreflightService(options: {
 
     let evidence: DatasetEvidence;
     try {
-      evidence = await fetchDatasetDetail(profile.datasetId, context, throttled, attempts, realSleep);
+      evidence = await fetchDatasetDetail(profile.datasetId, context, throttled, attempts, sleep);
     } catch {
       result.preflightStatus = "PREFLIGHT_FAILED";
       result.blockingReasons.push("PREFLIGHT_ERROR");
@@ -163,9 +188,6 @@ export function createBenchmarkPreflightService(options: {
     }
 
     result.shopFieldStatus = evidence.columns.includes(profile.shopField) ? "OK" : "MISSING";
-    const timeCheck = checkTimeFields(profile);
-    result.supportedTimeFields = timeCheck.supported;
-    result.timeFieldStatus = timeCheck.status;
 
     const metrics = registeredMetrics(profile);
     // Наличие магазина ≠ доступность метрики: статус только по фактическому списку saved metrics датасета.
@@ -176,15 +198,23 @@ export function createBenchmarkPreflightService(options: {
       result.metricStatus = available.length > 0 ? "METRIC_AVAILABLE" : "METRIC_UNAVAILABLE";
     }
 
+    // Временные поля — только по полям доступных метрик (не максимум по всем полям источника).
+    const timeCheck = metricTimeStatus(profile, metrics);
+    result.supportedTimeFields = timeCheck.supported;
+    result.timeFieldStatus = timeCheck.status;
+
+    // MS3-01B §1: extraction blockers — только невозможность выгрузки. Forecast — отдельный статус.
     const blockers: string[] = [];
     if (result.shopFieldStatus !== "OK") blockers.push("SHOP_FIELD_MISSING");
     if (result.timeFieldStatus === "TIME_FIELD_UNSUPPORTED") blockers.push("TIME_FIELD_UNSUPPORTED");
     if (result.metricStatus === "METRIC_UNAVAILABLE") blockers.push("METRIC_UNAVAILABLE");
     if (result.metricStatus === "METRIC_UNCONFIRMED") blockers.push("METRIC_LIST_UNAVAILABLE");
-    // forecastEligible=false не обходится: прогноз вне объёма MS3-01, причина фиксируется как ограничение пакета.
-    if (metrics.length > 0 && metrics.every((metric) => !metric.forecastEligible)) blockers.push("FORECAST_NOT_ELIGIBLE");
     result.blockingReasons = blockers;
     result.preflightStatus = blockers.length === 0 ? "PREFLIGHT_PASSED" : "PREFLIGHT_FAILED";
+
+    const forecast = assessForecast(metrics);
+    result.forecastStatus = forecast.forecastStatus;
+    result.forecastBlockers = forecast.forecastBlockers;
     return result;
   }
 
@@ -197,10 +227,10 @@ export function createBenchmarkPreflightService(options: {
     if (shopNo === null) return { ...result, lookupStatus: "INVALID_SHOPNO", blockingReasons: ["INVALID_SHOPNO"] };
     const context = createRetryContext(`benchmark-${shopNo}`);
     try {
-      await callWithRetry("benchmark-authenticate", "login", context, { attempts, sleep: realSleep, events: { push: () => {} } }, () => throttled.authenticate(), () => null);
+      await callWithRetry("benchmark-authenticate", "login", context, { attempts, sleep, events: { push: () => {} } }, () => throttled.authenticate(), () => null);
       const sourceShopNo = toSourceShopNo(shopNo, profile.shopFieldType);
       if (sourceShopNo === null) return { ...result, lookupStatus: "INVALID_SHOPNO", blockingReasons: ["INVALID_SHOPNO"] };
-      const response = await callWithRetry("benchmark-shop", "fetch", context, { attempts, sleep: realSleep, events: { push: () => {} } }, () => throttled.post("/api/v1/chart/data", {
+      const response = await callWithRetry("benchmark-shop", "fetch", context, { attempts, sleep, events: { push: () => {} } }, () => throttled.post("/api/v1/chart/data", {
         datasource: { id: profile.datasetId, type: "table" },
         queries: [{ filters: [{ col: profile.shopField, op: "IN", val: [sourceShopNo] }], columns: [profile.shopField], row_limit: 1 }],
         result_format: "json",
@@ -231,7 +261,7 @@ export function createBenchmarkPreflightService(options: {
           continue;
         }
         results.push(await checkOne(target.shop));
-        await realSleep(pauseMs); // пауза между магазинами: нагрузка на источник ограничена
+        await sleep(pauseMs); // пауза между магазинами: нагрузка на источник ограничена
       }
       const summary: BenchmarkPreflightSummary = {
         checked: results.length,
@@ -240,6 +270,8 @@ export function createBenchmarkPreflightService(options: {
         metricsAvailable: results.filter((item) => item.metricStatus === "METRIC_AVAILABLE").length,
         errors: results.filter((item) => item.preflightStatus === "PREFLIGHT_FAILED" || item.blockingReasons.includes("BENCHMARK_NOT_REGISTERED")).length,
         blockingReasons: [...new Set(results.flatMap((item) => item.blockingReasons))].sort(),
+        forecastEligible: results.filter((item) => item.forecastStatus === "FORECAST_ELIGIBLE").length,
+        forecastBlockers: [...new Set(results.flatMap((item) => item.forecastBlockers))].sort(),
       };
       return { generatedAt: now().toISOString(), dryRun: false, results, summary };
     },
@@ -249,18 +281,31 @@ export function createBenchmarkPreflightService(options: {
 /** Dry-run: проверяет конфигурацию (реестр + профили источников), к Superset НЕ обращается. */
 export function buildDryRunReport(now: () => Date = () => new Date()): BenchmarkPreflightReport {
   const profile = getActiveSourceProfile();
-  const results: BenchmarkShopResult[] = includedBenchmarkShops().map((shop) => ({
-    ...emptyResult(shop, shop.shopNo, now().toISOString()),
-    sourceProfileId: profile.id,
-    datasetId: profile.datasetId,
-    supportedTimeFields: [...profile.supportedTimeFields],
-    blockingReasons: ["DRY_RUN_NO_SOURCE_QUERIES"],
-  }));
+  const results: BenchmarkShopResult[] = includedBenchmarkShops().map((shop) => {
+    const metrics = registeredMetrics(profile);
+    const timeCheck = metricTimeStatus(profile, metrics);
+    const forecast = assessForecast(metrics);
+    return {
+      ...emptyResult(shop, shop.shopNo, now().toISOString()),
+      sourceProfileId: profile.id,
+      datasetId: profile.datasetId,
+      supportedTimeFields: timeCheck.supported,
+      timeFieldStatus: timeCheck.status,
+      forecastStatus: forecast.forecastStatus,
+      forecastBlockers: forecast.forecastBlockers,
+      blockingReasons: ["DRY_RUN_NO_SOURCE_QUERIES"],
+    };
+  });
   return {
     generatedAt: now().toISOString(),
     dryRun: true,
     results,
-    summary: { checked: results.length, found: 0, sourceAvailable: 0, metricsAvailable: 0, errors: 0, blockingReasons: ["DRY_RUN_NO_SOURCE_QUERIES"] },
+    summary: {
+      checked: results.length, found: 0, sourceAvailable: 0, metricsAvailable: 0, errors: 0,
+      blockingReasons: ["DRY_RUN_NO_SOURCE_QUERIES"],
+      forecastEligible: results.filter((r) => r.forecastStatus === "FORECAST_ELIGIBLE").length,
+      forecastBlockers: [...new Set(results.flatMap((r) => r.forecastBlockers))].sort(),
+    },
   };
 }
 

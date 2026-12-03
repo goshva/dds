@@ -1,8 +1,9 @@
-# MS3-01: Benchmark Stores Discovery & Preflight — отчёт
+# MS3-01 / MS3-01B: Benchmark Stores Discovery & Preflight — отчёт
 
-**Дата:** 2026-11-24
+**Дата:** 2026-11-24 (обновлено 2026-12-03: MS3-01B — разделение extraction/forecast eligibility + live readiness)
 **Ветка:** `feature/multi-shop-2-extraction`
-**Режим:** Read-only (реальные запросы к Superset не выполнялись)
+**Режим:** Read-only (реальные запросы к Superset в автономной проверке не выполнялись; live — действие оператора)
+**Коммит:** `2b7cc24` (финальный MS3-01) + правки MS3-01B в рабочем дереве (не закоммичены до приёмки)
 
 ---
 
@@ -28,7 +29,7 @@ API модуля: `listBenchmarkShops()`, `includedBenchmarkShops()`, `getBenchm
 
 ### 1.2 Benchmark Preflight Service (`src/server/shops/benchmark-preflight.ts`)
 
-Пакетный read-only сервис `createBenchmarkPreflightService({ transport?, maxAttempts?, pauseMs?, now? })`.
+Пакетный read-only сервис `createBenchmarkPreflightService({ transport?, maxAttempts?, pauseMs?, sleep?, now? })`.
 
 Логика на магазин (строго последовательно, concurrency = 1):
 
@@ -37,26 +38,28 @@ API модуля: `listBenchmarkShops()`, `includedBenchmarkShops()`, `getBenchm
 3. Если магазин не найден / источник недоступен — статус зафиксирован, переход к следующему.
 4. Если найден — проверка Source Profile по datasetId (fallback на DARKSTORE_3035 для неизвестного dataset запрещён).
 5. Один bounded `GET /api/v1/dataset/:id` (dataset-detail): наличие shop-поля, saved metrics.
-6. Временные поля проверяются через существующий `resolveTimeDimension`.
+6. Временные поля — **только по `allowedTimeFields` доступных метрик** (MS3-01B §4), а не максимум по всем полям источника; `date_supply` — единственное daily-поле метрики `qty_orders_delivered`, про `date_order` как daily ничего не утверждается.
 7. Метрики разрешаются через существующий `resolveMetricsForSource` (кросс-датасет отклоняется).
 8. Исключение одного магазина не прерывает пакет.
 
-Сервис **не принимает** JobsStore/Runner в конструкторе — архитектурная гарантия отсутствия jobs и записей в БД. Transport троттлится паузами (`pauseMs`, по умолчанию 250 мс) между HTTP-вызовами и между магазинами.
+**MS3-01B §1 — разделение eligibility:** extraction `blockingReasons` содержит только причины невозможности выгрузки; `FORECAST_NOT_ELIGIBLE` из блокеров **удалён**. Прогнозная готовность — отдельный независимый статус `forecastStatus` (`FORECAST_ELIGIBLE` / `FORECAST_NOT_ELIGIBLE` / `FORECAST_NOT_ASSESSED`) + `forecastBlockers`; правило — существующая `forecastEligible()` из `metric-profile.ts` (только CONFIRMED-семантика и `forecastEligible=true`; при PROVISIONAL `forecastStatus = FORECAST_NOT_ELIGIBLE`, не обходится).
 
-Структура результата на магазин (`BenchmarkShopResult`): независимые статусы `lookupStatus`, `sourceStatus`, `shopFieldStatus`, `timeFieldStatus`, `metricStatus`, `preflightStatus` + `blockingReasons`, `availableMetricProfileIds`, `supportedTimeFields`, `checkedAt`. Неизвестные значения — `null` / `[]`, вымышленных значений нет.
+**MS3-01B §3 — внедряемый sleep:** конструктор принимает `sleep?: (ms) => Promise<void>`; троттлинг, retry и межмагазинная пауза используют одну функцию. Тесты подставляют no-op.
 
-Дополнительно: `buildDryRunReport()` (проверка конфигурации без обращений к транспорту), `writeBenchmarkReport()` (синхронная запись JSON по явному пути оператора).
+Структура результата на магазин (`BenchmarkShopResult`): независимые `lookupStatus`, `sourceStatus`, `shopFieldStatus`, `timeFieldStatus`, `metricStatus`, `preflightStatus` + `blockingReasons`, `availableMetricProfileIds`, `supportedTimeFields`, `forecastStatus`, `forecastBlockers`, `checkedAt`. Неизвестные значения — `null` / `[]`.
+
+Дополнительно: `buildDryRunReport()` (проверка конфигурации без обращений к транспорту, считает timeFieldStatus по allowedTimeFields и forecast-статус), `writeBenchmarkReport()` (синхронная запись JSON по явному пути оператора).
 
 ### 1.3 API endpoint (`src/server/shops/extraction-api.ts`)
 
-`POST /api/multi-shop/benchmarks/preflight` — read-only, использует существующие механизмы Host/Origin-валидации Hono-приложения.
+`POST /api/multi-shop/benchmarks/preflight` — read-only, защищён существующим Hono middleware приложения (Host allowlist + Origin allowlist на `/api/*`; `toErrorResponse` не раскрывает внутренние детали).
 
 Запрос: `{}` — все магазины реестра; `{ "shops": ["6028"] }` — выборочная проверка (shopNo валидируются regex до обращения к источнику); `{ "dryRun": true }` — проверка конфигурации без запросов к Superset.
 
 Ответ: `200` + `{ status: "ok", data: BenchmarkPreflightReport }`.
-Ошибки: `400 INVALID_SHOPS / INVALID_SHOPNO`; `503 SOURCE_UNAVAILABLE` (нет зависимости `benchmarks` или авария сервиса; внутренние детали источника не раскрываются).
+Ошибки: `400 INVALID_SHOPS / INVALID_SHOPNO`; `503 SOURCE_UNAVAILABLE` (нет зависимости `benchmarks` или авария сервиса).
 
-Endpoint не создаёт extraction jobs и не изменяет данные. Зависимость `benchmarks` проброшена через `MultiShopApiDeps` / `createMultiShopApi` (в production — defaultTransport, в тестах — мок).
+Endpoint не создаёт extraction jobs и не изменяет данные. Зависимость `benchmarks` проброшена через `MultiShopApiDeps` / `createMultiShopApi` (production — defaultTransport, тесты — мок).
 
 ### 1.4 CLI (`tools/benchmark-preflight.ts`)
 
@@ -69,7 +72,7 @@ bun tools/benchmark-preflight.ts --dry-run
 
 npm-скрипты: `bun run benchmarks:preflight -- --all`, `bun run benchmarks:test`.
 
-Вывод: количество проверенных/найденных магазинов, доступных источников и метрик, количество ошибок, статусы по каждому магазину и список блокирующих причин. Код возврата: `0` — блокирующих ошибок нет, `3` — есть PREFLIGHT_FAILED/ошибки реестра, `2` — ошибка аргументов.
+Вывод: количество проверенных/найденных магазинов, доступных источников и метрик, ошибок, статусы по каждому магазину, список блокирующих причин (extraction) и forecast-статус. Коды возврата: `0` — блокирующих ошибок нет, `3` — есть PREFLIGHT_FAILED/ошибки реестра, `2` — ошибка аргументов.
 
 `--dry-run` не выполняет ни одного обращения к Superset (в т.ч. authenticate).
 
@@ -79,31 +82,31 @@ npm-скрипты: `bun run benchmarks:preflight -- --all`, `bun run benchmarks
 
 Файл: `tests/server/ms3-benchmark-preflight.test.ts` (mock-транспорт, без реального Superset).
 
-| # | Сценарий ТЗ | Тест | Результат |
-|---|---|---|---|
-| 1 | Все четыре магазина найдены | Registry 1 + Service 1 | PASS |
-| 2 | Один магазин не найден | Service 2 | PASS |
-| 3 | Источник Superset недоступен | Service 3 | PASS |
-| 4 | Нет подходящего Source Profile | Service 4 | PASS |
-| 5 | Магазин найден, метрика отсутствует | Service 5 | PASS |
-| 6 | Временное поле не поддерживается | Service 6 | PASS |
-| 7 | Preflight возвращает ошибку | Service 7 | PASS |
-| 8 | Ошибка одного не прерывает пакет | Service 8 | PASS |
-| 9 | Повторный запуск — корректная структура | Service 9 | PASS |
-| 10 | Не создаёт extraction jobs | Service 10 | PASS |
-| 11 | Не пишет в постоянное хранилище | Service 11 | PASS |
-| 12 | forecastEligible=false не обходится | Service 12 | PASS |
-| 13 | Неизвестный dataset без fallback на 3035 | Service 13 + Registry 13 | PASS |
-| 14 | CLI --dry-run без запросов к Superset | Transport 14 | PASS |
+| # | Сценарий | Результат |
+|---|---|---|
+| 1 | Все четыре магазина найдены | PASS |
+| 2 | Один магазин не найден | PASS |
+| 3 | Источник Superset недоступен | PASS |
+| 4 | Нет подходящего Source Profile | PASS |
+| 5 | Магазин найден, метрика отсутствует | PASS |
+| 6 | Временное поле не поддерживается | PASS |
+| 7 | Preflight возвращает ошибку | PASS |
+| 8 | Ошибка одного не прерывает пакет | PASS |
+| 9 | Повторный запуск — корректная структура | PASS |
+| 10 | Не создаёт extraction jobs | PASS |
+| 11 | Не пишет в постоянное хранилище | PASS |
+| 12 | forecastEligible=false не обходится; forecast — отдельный статус (FORECAST_NOT_ELIGIBLE отсутствует в blockingReasons) | PASS |
+| 13 | Неизвестный dataset без fallback на 3035 | PASS |
+| 14 | CLI --dry-run без запросов к Superset | PASS |
 
-Итоги прогонов:
+Итоги прогонов (фактические):
 
 - `bun test tests/server/ms3-benchmark-preflight.test.ts`: **21 pass / 0 fail** (46 expect).
 - Существующие тесты `src/server/shops` (identity, source-profile, lookup, adapter): **42 pass / 0 fail**.
 - Полный `tests/server`: **444 pass / 0 fail** (1929 expect, 24 файла).
 - `bunx tsc --noEmit`: **0 ошибок**.
 
-Проверка side effects: сервис не принимает JobsStore/Runner (архитектурно); transport в тестах — только мок; `--dry-run` не создаёт транспорт.
+Проверка side effects: сервис не принимает JobsStore/Runner (архитектурно); transport в тестах — только мок; `--dry-run` не создаёт транспорт; интеграционный тест с реальным `createBenchmarkPreflightService()` + mock `HttpTransport` доказывает `metricStatus=METRIC_AVAILABLE` + `forecastStatus=FORECAST_NOT_ELIGIBLE` + `preflightStatus=PREFLIGHT_PASSED` при доступных provisional-метриках.
 
 ---
 
@@ -117,35 +120,50 @@ npm-скрипты: `bun run benchmarks:preflight -- --all`, `bun run benchmarks
 
 ### Metric Profile Registry (`metric-profile.ts`)
 
-- Зарегистрирована одна метрика: `qty_orders_delivered` (dataset 3035), `semanticsStatus = PROVISIONAL`, `forecastEligible = false`.
-- `forecastEligible = false` не обходится: в `blockingReasons` фиксируется `FORECAST_NOT_ELIGIBLE`; прогнозирование вне объёма MS3-01.
+- Зарегистрирована одна метрика: `qty_orders_delivered` (dataset 3035), `semanticsStatus = PROVISIONAL`, `forecastEligible = false`. Правило не ослаблено.
+- `forecastEligible=false` не обходится: extraction не блокируется, но `forecastStatus = FORECAST_NOT_ELIGIBLE` (+ `FORECAST_NOT_ELIGIBLE` и `SEMANTICS_NOT_CONFIRMED` в `forecastBlockers`, а не в `blockingReasons`).
 - Если dataset не отдаёт список saved metrics, метрика получает `METRIC_UNCONFIRMED` (не `METRIC_AVAILABLE`).
+
+### Временные поля (MS3-01B §4)
+
+- Статус времени считается по `allowedTimeFields` метрик (для `qty_orders_delivered` это только `date_supply`); максимум по всем `supportedTimeFields` источника больше не берётся.
+- `date_order` не объявляется daily-verified: в метриках его нет, `timeFieldStatus` для него не считается.
 
 ### Прочее
 
-- Shop Lookup/Status-поле: lookup подтверждает наличие строк магазина, но не историю и не пригодность к прогнозированию.
+- Shop Lookup подтверждает наличие строк магазина, но не историю и не пригодность к прогнозированию.
 - Часовой пояс профиля — `ASSUMED` (Europe/Moscow), семантика даты атрибуции заказа не подтверждена.
 
 ---
 
-## 4. Фактические результаты проверки четырёх магазинов
+## 4. Фактические результаты проверки четырёх магазинов (автономная проверка)
 
-Реальный Superset в рамках задачи **не проверялся** (режим read-only без запуска live-запросов; live-проверка — действие оператора через CLI/API).
+Реальный Superset в рамках автономной проверки **не запрашивался** (live — отдельное действие оператора после явной авторизации; см. раздел 6 «Live readiness»).
 
-| shopNo | benchmarkId | lookupStatus | sourceStatus | preflightStatus | Факт источника |
-|---|---|---|---|---|---|
-| 6028 | benchmark-6028 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | **NOT_CHECKED** |
-| 8958 | benchmark-8958 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | **NOT_CHECKED** |
-| 8471 | benchmark-8471 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | **NOT_CHECKED** |
-| 9493 | benchmark-9493 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | **NOT_CHECKED** |
+| shopNo | benchmarkId | lookupStatus | sourceStatus | preflightStatus | forecastStatus | Факт источника |
+|---|---|---|---|---|---|---|
+| 6028 | benchmark-6028 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | FORECAST_NOT_ASSESSED | **NOT_CHECKED** |
+| 8958 | benchmark-8958 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | FORECAST_NOT_ASSESSED | **NOT_CHECKED** |
+| 8471 | benchmark-8471 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | FORECAST_NOT_ASSESSED | **NOT_CHECKED** |
+| 9493 | benchmark-9493 | NOT_CHECKED | NOT_CHECKED | NOT_CHECKED | FORECAST_NOT_ASSESSED | **NOT_CHECKED** |
 
 Mock-результаты тестов не являются фактическими данными источников.
 
 ---
 
-## 5. Условия перехода к следующему этапу
+## 5. Условия перехода к следующему этапу (выгрузка/прогноз)
 
-1. Выполнить операторский live-запуск `bun tools/benchmark-preflight.ts --all --out output/benchmarks/preflight.json` против реального Superset и зафиксировать фактические статусы.
-2. По итогам live-проверки: для магазинов вне dataset 3035 — завести подтверждённые Source Profile; для новых метрик — зарегистрировать Metric Profile (semantics-аудит).
-3. Подтвердить семантику `qty_orders_delivered` (правило атрибуции заказа к дате) и таймзону — до перехода `forecastEligible`.
-4. Контролируемая выгрузка и прогнозирование — только после закрытия пунктов 1–3; в MS3-01 не выполнялись.
+1. Операторский live-запуск `bun run benchmarks:preflight -- --shop 6028 --out docs/reports/ms3-benchmark-preflight-6028.json` (одно-магазинный) после явной авторизации владельца; проверить source/profile resolution и не подменять dataset/профиль.
+2. При валидном одно-магазинном результате — `bun run benchmarks:preflight -- --all --out docs/reports/ms3-benchmark-preflight.json`.
+3. По итогам live: для магазинов вне dataset 3035 — подтверждённые Source Profile; для новых метрик — Metric Profile (semantics-аудит).
+4. Подтвердить семантику `qty_orders_delivered` и таймзону — до перехода `forecastEligible` (сейчас PROVISIONAL → FORECAST_NOT_ELIGIBLE).
+5. Контролируемая выгрузка и прогнозирование — только после закрытия пунктов 1–4; в MS3-01/01B не выполнялись.
+
+---
+
+## 6. Live readiness (MS3-01B Phase B — НЕ запускается без явной авторизации владельца)
+
+- CLI готов: `--shop 6028 --out docs/reports/ms3-benchmark-preflight-6028.json`, затем `--all --out docs/reports/ms3-benchmark-preflight.json`.
+- Отчёт `docs/reports/ms3-benchmark-preflight.json` уже в индексе git (пустой каркас от autocommit — фактическое содержимое появится только после live-запуска).
+- Ограничения live-запуска: без extraction jobs, без исторических наблюдений, без записи в SQLite/постоянное хранилище, без reconciliation/forecast/backtest, без изменения семантики/forecast eligibility, без добавления неподдерживаемых Source Profiles, без вывода credentials/cookies/CSRF.
+- **Verdict до live:** `BLOCKED` на live-запуск (нет явной авторизации владельца в этой сессии); автономная приёмка по коду/тестам — `ACCEPTED` (код, типы, 444 теста, dry-run без запросов).

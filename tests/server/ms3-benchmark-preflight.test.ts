@@ -46,9 +46,11 @@ function mockTransport(responses: Array<{ path: string | RegExp; status: number;
 
 function mockService(responses: BenchmarkShopResult[], delayMs = 0): BenchmarkPreflightService {
   return {
-    async run() {
+    async run(_options?: { shops?: readonly string[] | undefined }) {
       await new Promise((r) => setTimeout(r, delayMs));
-      return { generatedAt: new Date().toISOString(), dryRun: false, results: responses, summary: { checked: responses.length, found: responses.filter((r) => r.lookupStatus === "SHOP_FOUND").length, sourceAvailable: responses.filter((r) => r.sourceStatus === "SOURCE_OK").length, metricsAvailable: responses.filter((r) => r.metricStatus === "METRIC_AVAILABLE").length, errors: responses.filter((r) => r.preflightStatus === "PREFLIGHT_FAILED" || r.blockingReasons.some((b) => b === "SOURCE_UNAVAILABLE" || b === "BENCHMARK_NOT_REGISTERED")).length, blockingReasons: [...new Set(responses.flatMap((r) => r.blockingReasons))].sort() } };
+      const forecastEligibleCount = responses.filter((r) => r.forecastStatus === "FORECAST_ELIGIBLE").length;
+      const forecastBlockers = [...new Set(responses.flatMap((r) => r.forecastBlockers ?? []))].sort();
+      return { generatedAt: new Date().toISOString(), dryRun: false, results: responses, summary: { checked: responses.length, found: responses.filter((r) => r.lookupStatus === "SHOP_FOUND").length, sourceAvailable: responses.filter((r) => r.sourceStatus === "SOURCE_OK").length, metricsAvailable: responses.filter((r) => r.metricStatus === "METRIC_AVAILABLE").length, errors: responses.filter((r) => r.preflightStatus === "PREFLIGHT_FAILED" || r.blockingReasons.some((b) => b === "SOURCE_UNAVAILABLE" || b === "BENCHMARK_NOT_REGISTERED")).length, blockingReasons: [...new Set(responses.flatMap((r) => r.blockingReasons))].sort(), forecastEligible: forecastEligibleCount, forecastBlockers } };
     },
   };
 }
@@ -61,7 +63,7 @@ function shopResult(overrides: Partial<BenchmarkShopResult> = {}): BenchmarkShop
     sourceProfileId: "darkstore-3035", datasetId: 3035, shopFieldStatus: "OK",
     timeFieldStatus: "DAILY_GRAIN_VERIFIED", metricStatus: "METRIC_AVAILABLE",
     availableMetricProfileIds: ["qty_orders_delivered"], supportedTimeFields: ["date_order", "date_supply"],
-    preflightStatus: "PREFLIGHT_PASSED", blockingReasons: [], checkedAt: new Date().toISOString(),
+    preflightStatus: "PREFLIGHT_PASSED", blockingReasons: [], forecastStatus: "FORECAST_NOT_ELIGIBLE", forecastBlockers: ["FORECAST_NOT_ELIGIBLE"], checkedAt: new Date().toISOString(),
   };
   // Массивы не сливаются: override полностью заменяет.
   return {
@@ -286,7 +288,7 @@ describe("MS3-01 Write Report", () => {
       generatedAt: "2026-01-01T00:00:00.000Z",
       dryRun: true,
       results: [],
-      summary: { checked: 0, found: 0, sourceAvailable: 0, metricsAvailable: 0, errors: 0, blockingReasons: [] },
+      summary: { checked: 0, found: 0, sourceAvailable: 0, metricsAvailable: 0, errors: 0, blockingReasons: [], forecastEligible: 0, forecastBlockers: [] },
     };
     await writeBenchmarkReport(report, outPath);
     const content = readFileSync(outPath, "utf8");
