@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { MetricProfile } from "./metric-profile";
-import { resolveMetricsForSource } from "./metric-profile";
+import { forecastEligible, resolveMetricsForSource } from "./metric-profile";
 import { createRetryContext, type RetryContext } from "./retry-context";
 import { callWithRetry, defaultTransport, type HttpTransport } from "./superset-http";
 import { interpretLookupResponse, type ShopLookupCode } from "./shop-lookup";
@@ -12,7 +12,7 @@ import { includedBenchmarkShops, type BenchmarkShop } from "./benchmark-registry
 
 const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-// ── Статусы (ТЗ MS3-01, раздел 5). lookupStatus переиспользует коды Shop Lookup. ──
+// ── Статусы (ТЗ MS3-01/01B). lookupStatus переиспользует коды Shop Lookup. ──
 
 export type BenchmarkLookupStatus = ShopLookupCode | "NOT_CHECKED";
 export type BenchmarkSourceStatus = "SOURCE_OK" | "SOURCE_UNAVAILABLE" | "SOURCE_PROFILE_UNSUPPORTED" | "NOT_CHECKED";
@@ -20,6 +20,8 @@ export type FieldCheckStatus = "OK" | "MISSING" | "NOT_CHECKED";
 export type TimeFieldCheckStatus = "TECHNICALLY_SUPPORTED" | "DAILY_GRAIN_VERIFIED" | "SEMANTICS_CONFIRMED" | "TIME_FIELD_UNSUPPORTED" | "NOT_CHECKED";
 export type MetricCheckStatus = "METRIC_AVAILABLE" | "METRIC_UNAVAILABLE" | "METRIC_UNCONFIRMED" | "NOT_CHECKED";
 export type PreflightOverallStatus = "PREFLIGHT_PASSED" | "PREFLIGHT_FAILED" | "NOT_CHECKED";
+/** MS3-01B: готовность к прогнозу независима от готовности extraction (blockingReasons). */
+export type ForecastCheckStatus = "FORECAST_ELIGIBLE" | "FORECAST_NOT_ELIGIBLE" | "FORECAST_NOT_ASSESSED";
 
 /** Итог проверки одного эталонного магазина; неизвестные поля — null/пустой массив, вымышленных значений нет. */
 export interface BenchmarkShopResult {
@@ -36,6 +38,8 @@ export interface BenchmarkShopResult {
   supportedTimeFields: string[];
   preflightStatus: PreflightOverallStatus;
   blockingReasons: string[];
+  forecastStatus: ForecastCheckStatus;
+  forecastBlockers: string[];
   checkedAt: string;
 }
 
@@ -46,6 +50,8 @@ export interface BenchmarkPreflightSummary {
   metricsAvailable: number;
   errors: number;
   blockingReasons: string[];
+  forecastEligible: number;
+  forecastBlockers: string[];
 }
 
 export interface BenchmarkPreflightReport {
@@ -67,7 +73,8 @@ function emptyResult(shop: BenchmarkShop | null, shopNo: string, checkedAt: stri
     sourceProfileId: null, datasetId: null,
     shopFieldStatus: "NOT_CHECKED", timeFieldStatus: "TIME_FIELD_UNSUPPORTED", metricStatus: "NOT_CHECKED",
     availableMetricProfileIds: [], supportedTimeFields: [],
-    preflightStatus: "NOT_CHECKED", blockingReasons: [], checkedAt,
+    preflightStatus: "NOT_CHECKED", blockingReasons: [],
+    forecastStatus: "FORECAST_NOT_ASSESSED", forecastBlockers: [], checkedAt,
   };
 }
 
